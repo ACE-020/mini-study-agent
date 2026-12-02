@@ -16,6 +16,22 @@ from web_history import cookie_names
 
 
 class DesktopTests(unittest.TestCase):
+    def test_logging_keeps_launching_if_both_log_paths_are_unwritable(self):
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            (folder / "desktop.log").mkdir()
+            (folder / "console.log").mkdir()
+            with patch.object(desktop.sys, "stdout", None), patch.object(desktop.sys, "stderr", None), \
+                    patch("desktop.logging.basicConfig") as configure, patch("desktop.logging.warning") as warn:
+                desktop.setup_logging(folder)
+                stream = desktop.sys.stdout
+                try:
+                    self.assertIs(desktop.sys.stderr, stream)
+                    self.assertIs(configure.call_args.kwargs["handlers"][0].stream, stream)
+                    warn.assert_called_once()
+                finally:
+                    stream.close()
+
     def test_source_keeps_existing_data_location(self):
         with patch.object(runtime_paths.sys, "frozen", False, create=True):
             self.assertEqual(runtime_paths.default_data_directory(), runtime_paths.RESOURCE_ROOT/"data")

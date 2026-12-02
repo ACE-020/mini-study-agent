@@ -961,8 +961,11 @@ def create_app(data_dir=None, client_factory=None, reader_factory=None, settings
         if failure is not None:
             return failure
         previous = conversation.get("collection_id")
-        previous_updated = conversation["updated_at"]
         conversation["collection_id"] = target
+        # 未首发的草稿只改内存归属：首发前不写空草稿文件，集合随首条消息一起落盘。
+        if conversation.get("draft") and not conversation["messages"]:
+            return None
+        previous_updated = conversation["updated_at"]
         conversation["updated_at"] = iso_now()
         try:
             persist_conversation(state, conversation)
@@ -2149,6 +2152,13 @@ def create_app(data_dir=None, client_factory=None, reader_factory=None, settings
             return error("原始指令只用于统一发送。")
         if unified and view != "organize":
             return error("统一发送只用于主页讨论错题、笔记与资料的对话。")
+        # 主页原稿允许首行缩进/末尾换行原样进入本轮模型；旧的补充框、作答等入口
+        # 不传这个标记，仍按原来的 strip() 语义处理，避免改变其它入口。
+        preserve_whitespace = payload.get("preserve_whitespace", False)
+        if not isinstance(preserve_whitespace, bool):
+            return error("原文空白保留标记格式有误。")
+        if preserve_whitespace and not unified:
+            return error("原文空白保留只用于统一发送。")
         try:
             state = get_state()
         except ModelError as exc:
@@ -2164,7 +2174,10 @@ def create_app(data_dir=None, client_factory=None, reader_factory=None, settings
         else:
             target = state
         user_text = message.strip()
-        visible_text = display_text.strip() if display_text is not None else user_text
+        if display_text is not None:
+            visible_text = display_text if preserve_whitespace else display_text.strip()
+        else:
+            visible_text = message if preserve_whitespace else user_text
         try:
             token = begin(target, payload.get("request_id"), state=state,
                           conversation_id=(conversation["id"] if conversation is not None else None))
@@ -2280,16 +2293,18 @@ def create_app(data_dir=None, client_factory=None, reader_factory=None, settings
             agent.trace = lambda event, value: events.append({"event": event, "value": value})
             task = "library" if view == "analysis" else "mixed" if view == "organize" else "notes" if view == "notes" else "review" if view == "review" else None
             unified_result = None
+            # 主页原稿入口保留首行缩进/末尾换行；其它入口仍用 strip()。
+            delivered_message = message if preserve_whitespace else message.strip()
             if unified:
                 # 分派只读用户本轮自己输入的指令；OCR 转写、原稿拼接等只作为资料送给模型。
-                unified_result = run_turn(agent, message.strip(), instruction=(instruction or user_text).strip(),
+                unified_result = run_turn(agent, delivered_message, instruction=(instruction or user_text).strip(),
                                           cancel_token=token, scope=scope, intent=intent, topic=topic,
                                           exercise_id=exercise_id, new_problem=new_problem, task=task,
                                           images=outgoing_images, selection=selection,
                                           attachment_text=attachment_text, image_ids=image_ids)
                 answer = unified_result["answer"]
             else:
-                answer = agent.run(message.strip(), cancel_token=token, scope=scope, intent=intent, topic=topic, exercise_id=exercise_id,
+                answer = agent.run(delivered_message, cancel_token=token, scope=scope, intent=intent, topic=topic, exercise_id=exercise_id,
                                    new_problem=new_problem, task=task,
                                    images=outgoing_images, selection=selection, attachment_text=attachment_text)
             proposals = []

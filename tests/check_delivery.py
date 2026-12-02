@@ -34,6 +34,7 @@ def main():
                 worker.start()
                 try:
                     subprocess.run(["node", "tests/browser_math_sequences.cjs"], cwd=ROOT, env=env, check=True)
+                    subprocess.run(["node", "tests/browser_collection_ui.cjs"], cwd=ROOT, env=env, check=True)
                 finally:
                     server.shutdown()
                     worker.join()

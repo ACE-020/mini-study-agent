@@ -22,7 +22,7 @@ python -m venv .venv
 .\.venv\Scripts\python.exe -m unittest discover -s tests -p "test_*.py"
 ```
 
-当前源码为 v20，已通过 227 项检查。个人题库和笔记、Key、虚拟环境、本机模型权重、参考书、实验原稿与缓存均不随源码分发。GLM 本机识别需另行安装运行环境和权重，见 [本机 OCR 说明](LOCAL_OCR.md)；源码不包含旧 Windows exe 体验包。完整上手流程见 [网页指南](WEB_GUIDE.md)，开发接手见 [教学与上下文说明](TUTORING.md)。
+当前源码与分发包统一为 v0.2.0，已通过 227 项检查。个人题库和笔记、Key、虚拟环境、本机模型权重、参考书、实验原稿与缓存均不随源码分发。GLM 本机识别需另行安装运行环境和权重，见 [本机 OCR 说明](LOCAL_OCR.md)；源码体验包不含 Windows exe，Windows 免安装体验版单独打包（见下文）。完整上手流程见 [网页指南](WEB_GUIDE.md)，开发接手见 [教学与上下文说明](TUTORING.md)。
 
 ## 历史对话与并行处理（2026-11-18）
 
@@ -82,7 +82,7 @@ python -m venv .venv
 
 ## Windows 免 Python 体验版
 
-历史 Windows 体验包位于开发者本机 dist/知错-Windows-x64.zip，未随当前源码仓库分发，功能也尚未更新到 v20。若另行获取此包，可分享给同学。解压后双击“知错.exe”，不需要安装 Python 或执行安装命令。启动小窗口会打开浏览器；关闭小窗口即退出程序，重复双击只会打开已有页面。
+当前分发包统一为 v0.2.0，由 `build_windows.py` 一起生成并放在 dist/ 下：`知错-Windows-x64-v0.2.0.zip`（免 Python 体验版）与 `知错-源码体验包-v0.2.0.zip`（源码体验包），两者附带的项目源码使用同一份 ZIP。解压后双击“知错.exe”，不需要安装 Python 或执行安装命令。启动小窗口会打开浏览器；关闭小窗口即退出程序，重复双击只会打开已有页面。
 
 适用于 Windows 10/11 x64。网页使用默认浏览器；PDF 导出需系统中已有 Edge 或 Chrome。首次在网页“模型设置”填写自己的 API Key（或另外获得的体验专用 Key）。软件不内置 Key，也不负责为共享 Key 设置调用额度。
 
@@ -90,7 +90,7 @@ exe 的数据与加密配置位于 %LOCALAPPDATA%\ZhicuoStudy，可从启动窗�
 
 当前 153 项自动检查通过。实际冻结程序已用本地 HTTP 模型替身验证图片/PDF、网页流程、加密配置、重复启动、重启持久化、原生窗口依赖和退出流程；验证时从 PATH 移除 Python，并把 PYTHONHOME/PYTHONPATH 指向不存在的目录。未对真实模型判断质量作额外承诺。
 
-重新构建（仅开发者需要 Python）：先安装 requirements-build.txt，再运行 `python build_windows.py`。桌面入口是 desktop.py，运行路径在 runtime_paths.py，构建验收入口是 tests/verify_windows_exe.py。构建不会带入个人数据目录。
+重新构建（仅开发者需要带 PyInstaller 的 Python 环境）：运行 `python build_windows.py`（可指定版本，如 `python build_windows.py v0.2.0`），它会重建 exe、生成源码体验包，并把同一份源码 ZIP 同时放进两个包。桌面入口是 desktop.py，运行路径在 runtime_paths.py，构建验收入口是 tests/verify_windows_exe.py。构建不会带入个人数据目录。
 
 ## 接手开发与完整功能体验（2026-10-22）
 

@@ -14,16 +14,16 @@
   <script defer src="/static/vendor/purify.min.js"></script>
   <script defer src="/static/vendor/katex/katex.min.js"></script>
   <script defer src="/static/vendor/katex/auto-render.min.js"></script>
-  <script defer src="/static/app.js?v=20261120-history-merge"></script>
+  <script defer src="/static/app.js?v=20261202-home-notice-float"></script>
   <script defer src="/static/file-preview.js?v=20261026-review-focus-v20"></script>
   <script defer src="/static/settings.js?v=20261026-review-focus-v20"></script>
   <script defer src="/static/chat-composer.js?v=20261026-review-focus-v20"></script>
   <script defer src="/static/chat-queue.js?v=20261026-review-focus-v20"></script>
   <script defer src="/static/exercise-math.js?v=20261026-review-focus-v20"></script>
-  <script defer src="/static/math-keyboard.js?v=20261120-home-math-keys"></script>
+  <script defer src="/static/math-keyboard.js?v=20261126-mode-switch"></script>
   <link rel="stylesheet" href="/static/vendor/mathlive/mathlive-fonts.css">
   <script defer src="/static/vendor/mathlive/mathlive.min.js"></script>
-  <script defer src="/static/math-input-mode.js?v=20261120-home-math"></script>
+  <script defer src="/static/math-input-mode.js?v=20261126-mode-switch-ast"></script>
   <script defer src="/static/formula-matrix.js?v=20261119-draft-view"></script>
   <script defer src="/static/materials.js?v=20261026-review-focus-v20"></script>
   <link rel="stylesheet" href="/static/materials.css?v=20261026-review-focus-v20">
@@ -47,7 +47,7 @@
   <link rel="stylesheet" href="/static/chat-composer.css?v=20261026-review-focus-v20">
   <link rel="stylesheet" href="/static/review-focus.css?v=20261026-review-focus-v20">
   <link rel="stylesheet" href="/static/conversations.css?v=20261118-conversations">
-  <link rel="stylesheet" href="/static/home-layout.css?v=20261120-home">
+  <link rel="stylesheet" href="/static/home-layout.css?v=20261202-home-notice-float">
 </head>
 <body class="home-shell">
   <svg class="icon-defs" aria-hidden="true"><defs>
@@ -161,8 +161,11 @@
                         <div class="home-compose-tools">
                           <button id="draft-undo" class="text-button" type="button" disabled aria-keyshortcuts="Control+Z Meta+Z" title="撤回上一步（Ctrl+Z / ⌘Z）">撤回</button>
                           <button id="draft-redo" class="text-button" type="button" disabled aria-keyshortcuts="Control+Shift+Z Control+Y Meta+Shift+Z Meta+Y" title="重做（Ctrl+Shift+Z / Ctrl+Y）">重做</button>
-                          <button id="draft-view-toggle" class="text-button" type="button" aria-pressed="true" aria-controls="formula-pane draft" title="查看可编辑的 LaTeX 原文">查看渲染后文字</button>
                         </div>
+                      </div>
+                      <div class="draft-mode-switch" role="group" aria-label="原稿显示方式">
+                        <button id="draft-mode-rendered" class="draft-mode-button is-active" type="button" aria-pressed="true" aria-controls="formula-pane draft" title="渲染公式与文字">渲染</button>
+                        <button id="draft-mode-source" class="draft-mode-button" type="button" aria-pressed="false" aria-controls="draft" title="编辑纯文本源码">纯文本</button>
                       </div>
                       <div id="formula-pane" class="formula-pane" hidden>
                         <div id="formula-editor-host" class="formula-editor-host"></div>
@@ -181,7 +184,7 @@
                           <label class="ocr-choice home-model-choice"><span>识图模型</span><select data-ocr-backend aria-label="识图模型"><option value="remote">云端识图 · DeepSeek / 已配置服务</option><option value="local">GLM 本机识别 · 无识图 API 费用</option></select><span class="ocr-choice-feedback" role="status"></span></label>
                           <label class="home-model-choice"><span>对话模型</span><select data-chat-model="organize" aria-label="对话模型"></select></label>
                         </div>
-                        <button id="organize-submit" class="button primary home-submit" type="button" aria-label="发送消息"><span>发送消息</span><svg aria-hidden="true"><use href="#i-arrow-up"/></svg></button>
+                        <button id="organize-submit" class="button primary home-submit" type="button" aria-label="发送消息" aria-keyshortcuts="Control+Enter" title="发送消息（Ctrl+Enter）"><span>发送消息</span><svg aria-hidden="true"><use href="#i-arrow-up"/></svg></button>
                       </div>
                     </div>
                     <div class="home-compose-meta">
@@ -194,6 +197,25 @@
                       <span id="draft-count" class="home-draft-count">0 / 80000</span>
                     </div>
                   </section>
+                </div>
+              </div>
+              <div id="home-collection-view" class="home-collection-view">
+                <div class="collection-page">
+                  <header class="collection-page-head">
+                    <button id="collection-back" class="text-button" type="button">← 返回主页</button>
+                    <div class="collection-page-title"><h1 id="collection-page-title">集合</h1><p id="collection-page-meta" class="helper"></p></div>
+                    <button id="collection-page-new-chat" class="button primary small" type="button">＋ 新对话</button>
+                  </header>
+                  <div class="collection-page-body">
+                    <section class="collection-page-section">
+                      <h2>本集合对话</h2>
+                      <div id="collection-page-conversations"></div>
+                    </section>
+                    <section class="collection-page-section">
+                      <h2>资料</h2>
+                      <div id="collection-page-materials"></div>
+                    </section>
+                  </div>
                 </div>
               </div>
             </section>

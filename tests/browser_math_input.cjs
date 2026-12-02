@@ -10,6 +10,9 @@ const base = process.env.STUDY_QA_URL || 'http://127.0.0.1:8766';
   const browser = await chromium.launch({headless: true, channel: 'chrome'});
   try {
     const page = await browser.newPage({viewport: {width: 1360, height: 1000}});
+    await page.context().grantPermissions(["clipboard-read", "clipboard-write"], {
+      origin: new URL(base).origin
+    });
     const errors = [];
     page.on('pageerror', error => errors.push(error.message));
     page.on('console', message => {
@@ -21,7 +24,14 @@ const base = process.env.STUDY_QA_URL || 'http://127.0.0.1:8766';
 
     const draft = page.locator('#draft');
     const field = page.locator('#formula-editor-host math-field');
-    const toggle = page.locator('#draft-view-toggle');
+    const modeRendered = page.locator('#draft-mode-rendered');
+    const modeSource = page.locator('#draft-mode-source');
+    const toggle = {
+      async click() {
+        const rendered = await modeRendered.getAttribute('aria-pressed') === 'true';
+        await (rendered ? modeSource : modeRendered).click();
+      }
+    };
     const value = () => draft.inputValue();
     const fieldLatex = () => field.evaluate(node => node.getValue('latex'));
     const fieldMode = () => field.evaluate(node => node.mode);
@@ -58,6 +68,22 @@ const base = process.env.STUDY_QA_URL || 'http://127.0.0.1:8766';
       const active = document.activeElement;
       return Boolean(active && active.closest && active.closest('.formula-editor-host'));
     });
+    const ensureFieldFocus = async () => {
+      await field.click();
+      await page.waitForFunction(() => {
+        const node = document.querySelector('#formula-editor-host math-field');
+        const active = document.activeElement;
+        return Boolean(node && (active === node || (node.shadowRoot && node.shadowRoot.activeElement)));
+      });
+    };
+    const waitFieldFocus = () => page.waitForFunction(() => {
+      const node = document.querySelector('#formula-editor-host math-field');
+      const active = document.activeElement;
+      return Boolean(node && (active === node || (node.shadowRoot && node.shadowRoot.activeElement)));
+    });
+    const readClipboard = () => page.evaluate(() => navigator.clipboard.readText());
+    const writeClipboard = text => page.evaluate(value => navigator.clipboard.writeText(value), text);
+    const normalizeClipboard = text => String(text).replace(/\r\n/g, '\n');
     const openMatrixPanel = async kind => {
       // 同一个编辑器关闭符号浮层后，也能再次点击打开。
       await field.click();
@@ -94,8 +120,14 @@ const base = process.env.STUDY_QA_URL || 'http://127.0.0.1:8766';
     assert.equal(await page.locator('#home-attach-button').isVisible(), true);
     assert.equal(await page.locator('#formula-pane').isVisible(), true);
     assert.equal(await draft.isVisible(), false);
-    assert.equal(await toggle.innerText(), '查看原文');
-    assert.deepEqual(await page.locator('.home-compose-tools .text-button').allTextContents(), ['撤回', '重做', '查看原文']);
+    assert.equal(await modeRendered.getAttribute('aria-pressed'), 'true');
+    assert.equal(await modeSource.getAttribute('aria-pressed'), 'false');
+    assert.deepEqual(await page.locator('.home-compose-tools .text-button').allTextContents(), ['撤回', '重做']);
+    assert.deepEqual(await page.locator('.draft-mode-button').allTextContents(), ['渲染', '纯文本']);
+    assert.equal(await page.locator('.draft-mode-switch').evaluate(node => {
+      const style = getComputedStyle(node);
+      return style.justifyContent === 'center';
+    }), true);
     assert.equal(await page.locator('#draft-undo').isDisabled(), true);
     assert.equal(await page.locator('#draft-redo').isDisabled(), true);
     assert.equal(await page.locator('#draft-count').innerText(), '0 / 80000');
@@ -105,6 +137,45 @@ const base = process.env.STUDY_QA_URL || 'http://127.0.0.1:8766';
     // 空字段不得出现幽灵 `$  $`，也不能提前写坏 #draft
     assert.equal(await fieldLatex(), '');
     assert.equal(await value(), '');
+
+    // 用实际字形位置检查软换行，避免正文被压成左侧窄列。
+    const longText = '这是一段用于检查编辑区自然换行的中文文字'.repeat(3);
+    for (const [width, minCharsOnFirstLine] of [[1360, 20], [390, 8]]) {
+      await page.setViewportSize({width, height: 1000});
+      const hint = field.locator('[part=placeholder]');
+      await hint.waitFor({state: 'visible'});
+      const hintFits = await hint.evaluate(node => {
+        const hintText = node.querySelector('.ML__base').getBoundingClientRect();
+        const area = node.getBoundingClientRect();
+        return hintText.width <= area.width + 1 && hintText.height <= 70;
+      });
+      assert.equal(hintFits, true, `Placeholder layout at ${width}px`);
+
+      await field.click();
+      await page.keyboard.insertText(longText);
+      await page.waitForFunction(text => document.querySelector('#draft').value === text, longText);
+      const rowCounts = await field.evaluate(node => {
+        const body = node.shadowRoot.querySelector('.ML__content > .ML__latex');
+        const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
+        const rows = new Map();
+        const range = document.createRange();
+        for (let text = walker.nextNode(); text; text = walker.nextNode()) {
+          for (let i = 0; i < text.length; i += 1) {
+            if (!/[\u4e00-\u9fff]/.test(text.data[i])) continue;
+            range.setStart(text, i);
+            range.setEnd(text, i + 1);
+            const row = Math.round(range.getBoundingClientRect().top);
+            rows.set(row, (rows.get(row) || 0) + 1);
+          }
+        }
+        return Array.from(rows.values());
+      });
+      assert.ok(rowCounts[0] >= minCharsOnFirstLine, `${width}px: ${rowCounts}`);
+      assert.ok(rowCounts.length > 1, `${width}px: long text must wrap`);
+      assert.equal(rowCounts.reduce((sum, count) => sum + count, 0), longText.length);
+      await clearDraft();
+    }
+    await page.setViewportSize({width: 1360, height: 1000});
 
     /* 2. 真实键入的普通中英文不会变成 $...$；切原文逐字保留（本次回归重点） */
     await field.click();
@@ -122,7 +193,9 @@ const base = process.env.STUDY_QA_URL || 'http://127.0.0.1:8766';
     assert.equal(await page.locator('#draft-count').innerText(), `${'原稿 Hello 123'.length} / 80000`);
 
     await toggle.click();
-    assert.equal(await toggle.innerText(), '查看渲染后文字');
+    assert.equal(await modeSource.getAttribute('aria-pressed'), 'true');
+    assert.equal(await modeRendered.getAttribute('aria-pressed'), 'false');
+    assert.equal(await modeSource.evaluate(node => node.classList.contains('is-active')), true);
     assert.equal(await draft.isVisible(), true);
     assert.equal(await page.locator('#formula-pane').isVisible(), false);
     assert.equal(await value(), '原稿 Hello 123');
@@ -151,7 +224,7 @@ const base = process.env.STUDY_QA_URL || 'http://127.0.0.1:8766';
     assert.equal(await mathCount(await value()), 0);
     assert.equal(await fieldMode(), 'text');
 
-    // 可视区是单行，但回车后的换行要留在草稿里，继续打字也不能被归一化吞掉
+    // 回车后的硬换行要留在草稿里，继续打字也不能被归一化吞掉
     await field.evaluate(node => {
       node.focus();
       node.executeCommand('moveToMathfieldEnd');
@@ -211,6 +284,253 @@ const base = process.env.STUDY_QA_URL || 'http://127.0.0.1:8766';
     await page.keyboard.type('2^10 ');
     await page.keyboard.insertText('后文');
     await page.waitForFunction(() => document.querySelector('#draft').value === '说明 $2^{10}$ 后文');
+
+    // 真实键入 y=x^2：y= 正文与 x^2 数学段使用同一数学字族/字号，且不额外套 $$。
+    await page.evaluate(() => window.mathInputMode.setView('source'));
+    await setDraft('');
+    await page.evaluate(() => window.mathInputMode.setView('rendered'));
+    await waitFieldEmpty();
+    await field.click();
+    await page.keyboard.type('y=x^2');
+    await page.waitForFunction(() => {
+      const text = document.querySelector('#draft').value;
+      return text.startsWith('y=') && window.mathInputMode.parseDraft(text).some(part => part.type === 'math');
+    });
+    await page.evaluate(() => document.fonts ? document.fonts.ready : null);
+    await page.evaluate(() => new Promise(resolve =>
+      requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    await page.waitForFunction(() => {
+      const node = document.querySelector('#formula-editor-host math-field');
+      const content = node && node.shadowRoot && node.shadowRoot.querySelector('.ML__content > .ML__latex');
+      if (!content) return false;
+      const text = content.textContent || '';
+      return text.includes('y') && text.includes('=') && text.includes('x') &&
+        Array.from(content.querySelectorAll('.ML__text, .ML__cmr, .ML__mord'))
+          .some(el => /KaTeX/i.test(getComputedStyle(el).fontFamily));
+    });
+    const mixedVisual = await field.evaluate(node => {
+      const content = node.shadowRoot && node.shadowRoot.querySelector('.ML__content > .ML__latex');
+      if (!content) return null;
+      const walker = document.createTreeWalker(content, NodeFilter.SHOW_TEXT, null);
+      const chars = [];
+      while (walker.nextNode()) {
+        const textNode = walker.currentNode;
+        const parent = textNode.parentElement;
+        if (!parent || parent.closest('[part=placeholder]')) continue;
+        if (!parent.getClientRects().length) continue;
+        const value = textNode.nodeValue || '';
+        for (let i = 0; i < value.length; i += 1) {
+          if (value[i] === 'y' || value[i] === '=' || value[i] === 'x') {
+            chars.push({ch: value[i], node: textNode, index: i, parent: parent});
+          }
+        }
+      }
+      const pick = ch => chars.find(item => item.ch === ch) || null;
+      const measure = item => {
+        if (!item) return null;
+        const range = document.createRange();
+        range.setStart(item.node, item.index);
+        range.setEnd(item.node, item.index + 1);
+        const rect = range.getBoundingClientRect();
+        const style = getComputedStyle(item.parent);
+        return {
+          family: style.fontFamily,
+          style: style.fontStyle,
+          size: parseFloat(style.fontSize),
+          top: rect.top,
+          bottom: rect.bottom
+        };
+      };
+      return {y: measure(pick('y')), equal: measure(pick('=')), math: measure(pick('x'))};
+    });
+    assert.ok(mixedVisual && mixedVisual.y && mixedVisual.equal && mixedVisual.math,
+      '可见正文必须能定位 y、=、x 三个字符');
+    assert.match(mixedVisual.y.family, /KaTeX_Main/);
+    assert.match(mixedVisual.equal.family, /KaTeX_Main/);
+    assert.match(mixedVisual.math.family, /KaTeX_Math/);
+    assert.equal(mixedVisual.math.style, 'italic');
+    assert.ok(Math.abs(mixedVisual.y.size - mixedVisual.math.size) <= 1);
+    // 不比较 bbox.top（上标/不同 ascender 会差几像素）；只要求三个字形行框垂直重叠。
+    const sameLine = Math.max(mixedVisual.y.top, mixedVisual.equal.top, mixedVisual.math.top) <
+      Math.min(mixedVisual.y.bottom, mixedVisual.equal.bottom, mixedVisual.math.bottom);
+    assert.equal(sameLine, true);
+    assert.equal((await value()).includes('$$'), false);
+
+    // 代码围栏里的 y=x^2 永远只是字面，不进入数学 DOM。
+    await page.evaluate(() => window.mathInputMode.setView('source'));
+    await setDraft('```\ny=x^2\n```');
+    await page.evaluate(() => window.mathInputMode.setView('rendered'));
+    await page.waitForFunction(() => {
+      const node = document.querySelector('#formula-editor-host math-field');
+      return Boolean(node && window.mathInputMode.decodeLiteralText(node.getValue('latex')).includes('y=x^2'));
+    });
+    assert.equal(await value(), '```\ny=x^2\n```');
+    assert.equal(await mathCount(await value()), 0);
+    assert.equal(await field.evaluate(node => Boolean(node.shadowRoot.querySelector('.ML__msubsup'))), false);
+
+    /* 3c. 数学模式 Enter：在公式闭合定界符后换行，光标进入下一行正文。 */
+    const enterSubmits = [];
+    const recordEnterSubmit = request => {
+      if (request.method() === 'POST' && new URL(request.url()).pathname === '/api/chat') enterSubmits.push(request);
+    };
+    page.on('request', recordEnterSubmit);
+    try {
+      await page.evaluate(() => window.mathInputMode.setView('source'));
+      await setDraft('left $$x+1$$right');
+      await page.evaluate(() => window.mathInputMode.setView('rendered'));
+      await page.waitForFunction(() =>
+        Boolean(document.querySelector('#formula-editor-host math-field')?.shadowRoot?.querySelector('.ML__draft-formula')));
+      await field.locator('.ML__draft-formula').first().click();
+      await page.waitForFunction(() => document.querySelector('#formula-editor-host math-field').mode === 'math');
+      await page.keyboard.press('Enter');
+      await page.waitForFunction(() => document.querySelector('#draft').value === 'left $$x+1$$\nright');
+      assert.equal(await value(), 'left $$x+1$$\nright');
+      assert.equal(await field.locator('.ML__draft-formula').count(), 1);
+      assert.equal(enterSubmits.length, 0);
+      await page.keyboard.type('Z');
+      await page.waitForFunction(() => document.querySelector('#draft').value === 'left $$x+1$$\nZright');
+      const nextLine = await field.evaluate(node => {
+        const content = node.shadowRoot.querySelector('.ML__content > .ML__latex');
+        const formula = node.shadowRoot.querySelector('.ML__draft-formula');
+        if (!content || !formula) return null;
+        const walker = document.createTreeWalker(content, NodeFilter.SHOW_TEXT, null);
+        while (walker.nextNode()) {
+          const textNode = walker.currentNode;
+          const index = (textNode.nodeValue || '').indexOf('Z');
+          if (index < 0) continue;
+          const range = document.createRange();
+          range.setStart(textNode, index);
+          range.setEnd(textNode, index + 1);
+          return {
+            zTop: range.getBoundingClientRect().top,
+            formulaBottom: formula.getBoundingClientRect().bottom
+          };
+        }
+        return null;
+      });
+      assert.ok(nextLine, '换行后的 Z 必须可见');
+      assert.ok(nextLine.zTop >= nextLine.formulaBottom - 2, 'LF 后的文字必须显示在公式下一行');
+
+      await page.evaluate(() => window.mathInputMode.setView('source'));
+      await setDraft('前文$\\frac{1}{2}$后文');
+      await page.evaluate(() => window.mathInputMode.setView('rendered'));
+      await page.waitForFunction(() =>
+        Boolean(document.querySelector('#formula-editor-host math-field')?.shadowRoot?.querySelector('.ML__mfrac')));
+      await field.locator('.ML__mfrac').first().click();
+      await page.waitForFunction(() => document.querySelector('#formula-editor-host math-field').mode === 'math');
+      await page.keyboard.press('Shift+Enter');
+      await page.waitForFunction(() => document.querySelector('#draft').value === '前文$\\frac{1}{2}$\n后文');
+      await page.keyboard.type('Q');
+      await page.waitForFunction(() => document.querySelector('#draft').value === '前文$\\frac{1}{2}$\nQ后文');
+
+      await page.evaluate(() => window.mathInputMode.setView('source'));
+      await setDraft('前文$x^2$后文');
+      await page.evaluate(() => window.mathInputMode.setView('rendered'));
+      await page.waitForFunction(() =>
+        Boolean(document.querySelector('#formula-editor-host math-field')?.shadowRoot?.querySelector('.ML__msubsup')));
+      await field.locator('.ML__msubsup').first().click();
+      await page.waitForFunction(() => document.querySelector('#formula-editor-host math-field').mode === 'math');
+      await page.keyboard.press('Enter');
+      await page.waitForFunction(() => document.querySelector('#draft').value === '前文$x^2$\n后文');
+
+      await page.evaluate(() => window.mathInputMode.setView('source'));
+      await setDraft('A$$$$B');
+      await page.evaluate(() => window.mathInputMode.setView('rendered'));
+      await page.waitForFunction(() =>
+        Boolean(document.querySelector('#formula-editor-host math-field')?.shadowRoot?.querySelector('.ML__draft-formula')));
+      await field.locator('.ML__draft-formula').first().click();
+      // 空灰框在 MathLive 里可能报 mode=text，不能等 mode=math；只等焦点。
+      await waitFieldFocus();
+      await page.keyboard.press('Enter');
+      await page.waitForFunction(() => document.querySelector('#draft').value === 'A$$$$\nB');
+      const emptyCaret = await field.evaluate(node => ({
+        position: node.position,
+        lastOffset: node._mathfield.model.lastOffset
+      }));
+      assert.ok(emptyCaret.position < emptyCaret.lastOffset,
+        `空灰框 Enter 后光标应在 LF 后而不是文末：${emptyCaret.position}/${emptyCaret.lastOffset}`);
+      await page.keyboard.type('Z');
+      await page.waitForFunction(() => document.querySelector('#draft').value === 'A$$$$\nZB');
+
+      await page.evaluate(() => window.mathInputMode.setView('source'));
+      await setDraft('A $$$$B');
+      await page.evaluate(() => window.mathInputMode.setView('rendered'));
+      await page.waitForFunction(() =>
+        Boolean(document.querySelector('#formula-editor-host math-field')?.shadowRoot?.querySelector('.ML__draft-formula')));
+      await field.locator('.ML__draft-formula').first().click();
+      await waitFieldFocus();
+      await page.keyboard.press('Enter');
+      await page.waitForFunction(() => document.querySelector('#draft').value === 'A $$$$\nB');
+
+      await page.evaluate(() => window.mathInputMode.setView('source'));
+      await setDraft('A $$x$$$$y^2$$tail');
+      await page.evaluate(() => window.mathInputMode.setView('rendered'));
+      await page.waitForFunction(() =>
+        document.querySelectorAll('#formula-editor-host math-field')[0]?.shadowRoot?.querySelectorAll('.ML__draft-formula').length === 2);
+      await field.locator('.ML__draft-formula').first().click();
+      await page.waitForFunction(() => document.querySelector('#formula-editor-host math-field').mode === 'math');
+      await page.keyboard.press('Enter');
+      await page.waitForFunction(() => document.querySelector('#draft').value === 'A $$x$$\n$$y^2$$tail');
+      assert.equal(await value(), 'A $$x$$\n$$y^2$$tail');
+      assert.equal(await field.locator('.ML__draft-formula').count(), 2);
+      await page.evaluate(() => window.mathInputMode.setView('source'));
+      assert.equal(await value(), 'A $$x$$\n$$y^2$$tail');
+      await page.evaluate(() => window.mathInputMode.setView('rendered'));
+
+      await page.evaluate(() => window.mathInputMode.setView('source'));
+      await setDraft('readonly $$x$$ tail');
+      await page.evaluate(() => window.mathInputMode.setView('rendered'));
+      await page.waitForFunction(() =>
+        Boolean(document.querySelector('#formula-editor-host math-field')?.shadowRoot?.querySelector('.ML__draft-formula')));
+      await page.evaluate(() => { document.querySelector('#draft').readOnly = true; });
+      await page.waitForFunction(() => document.querySelector('#formula-editor-host math-field')?.readOnly === true);
+      await field.locator('.ML__draft-formula').first().click();
+      await page.keyboard.press('Enter');
+      await page.waitForTimeout(80);
+      assert.equal(await value(), 'readonly $$x$$ tail');
+      await page.evaluate(() => { document.querySelector('#draft').readOnly = false; });
+      await page.waitForFunction(() => document.querySelector('#formula-editor-host math-field')?.readOnly === false);
+      assert.equal(enterSubmits.length, 0);
+    } finally {
+      page.off('request', recordEnterSubmit);
+    }
+
+    // 自己键入显式定界符时，x^ 后继续输入不能被自动上标截走。
+    await page.evaluate(() => window.mathInputMode.setView('source'));
+    await setDraft('');
+    await page.evaluate(() => window.mathInputMode.setView('rendered'));
+    await waitFieldEmpty();
+    await field.click();
+    await page.keyboard.type('$x^2$');
+    await page.waitForFunction(() => document.querySelector('#draft').value === '$x^2$');
+    await page.evaluate(() => window.mathInputMode.setView('source'));
+    await setDraft('');
+    await page.evaluate(() => window.mathInputMode.setView('rendered'));
+    await waitFieldEmpty();
+    await field.click();
+    await page.keyboard.type('\\(x^2\\)');
+    await page.waitForFunction(() => document.querySelector('#draft').value === '\\(x^2\\)');
+    await page.evaluate(() => window.mathInputMode.setView('source'));
+    await setDraft('');
+    await page.evaluate(() => window.mathInputMode.setView('rendered'));
+    await waitFieldEmpty();
+    await field.click();
+    await page.keyboard.type('\\[x^2\\]');
+    await page.waitForFunction(() => document.querySelector('#draft').value === '\\[x^2\\]');
+    await page.evaluate(() => window.mathInputMode.setView('source'));
+    await setDraft('');
+    await page.evaluate(() => window.mathInputMode.setView('rendered'));
+    await waitFieldEmpty();
+    await field.click();
+    await page.keyboard.type('obj[0]');
+    await page.waitForFunction(() => document.querySelector('#draft').value === 'obj[0]');
+    await page.evaluate(() => window.mathInputMode.setView('source'));
+    await setDraft('');
+    await page.evaluate(() => window.mathInputMode.setView('rendered'));
+    await waitFieldEmpty();
+    await field.click();
+    await page.keyboard.type('a = x != 0 ? 1 : 2;');
+    await page.waitForFunction(() => document.querySelector('#draft').value === 'a = x != 0 ? 1 : 2;');
 
     /* 4. 粘贴带换行的文字：原文保留换行，不变成 $...$ */
     await toggle.click();
@@ -489,11 +809,21 @@ const base = process.env.STUDY_QA_URL || 'http://127.0.0.1:8766';
     const rowsTip = page.locator('#fmx-rows-tip');
     const rowsValue = () => page.locator('#fmx-rows').inputValue();
     const sizeTipText = '只能是1~20内的整数！';
-    await page.locator('#fmx-cols').fill('2');
+    await page.locator('#fmx-cols').evaluate(node => {
+      node.value = '2';
+      node.dispatchEvent(new Event('input', {bubbles: true}));
+      node.dispatchEvent(new Event('change', {bubbles: true}));
+    });
+    await page.waitForFunction(() =>
+      document.querySelector('#fmx-cols')?.value === '2' &&
+      / 2 列矩阵预览$/.test(document.querySelector('.fmx-manual-preview')?.getAttribute('aria-label') || ''));
     await page.locator('#fmx-rows').fill('25');
     assert.equal(await rowsValue(), '20');
     assert.equal(await rowsTip.innerText(), sizeTipText);
     assert.equal(await rowsTip.isVisible(), true);
+    // 预览 aria-label 比输入事件晚一帧；先等它真正反映 20×2，避免读到上一轮的 20×3。
+    await page.waitForFunction(() =>
+      document.querySelector('.fmx-manual-preview')?.getAttribute('aria-label') === '20 行 2 列矩阵预览');
     assert.equal(await page.locator('.fmx-manual-preview').getAttribute('aria-label'), '20 行 2 列矩阵预览');
     await page.locator('#fmx-rows').fill('0');
     assert.equal(await rowsValue(), '1');
@@ -614,6 +944,46 @@ const base = process.env.STUDY_QA_URL || 'http://127.0.0.1:8766';
     await page.waitForFunction(() => !state.busy);
     await page.evaluate(() => newConversation());
 
+    /* 12b. Ctrl+Enter 走同一条发送链路，两个编辑视图的 Enter 都继续换行 */
+    const chatRequests = [];
+    const recordChatRequest = request => {
+      if (request.method() === 'POST' && new URL(request.url()).pathname === '/api/chat') chatRequests.push(request);
+    };
+    page.on('request', recordChatRequest);
+    try {
+      for (const [index, view, editor] of [[0, 'rendered', field], [1, 'source', draft]]) {
+        await page.evaluate(mode => window.mathInputMode.setView(mode), view);
+        await editor.click();
+        await page.keyboard.press('Control+Enter'); // 空草稿时发送按钮禁用
+        await page.keyboard.insertText('快捷键第一行');
+        await page.keyboard.press('Enter');
+        await page.keyboard.insertText('原稿第二行');
+        const original = '快捷键第一行\n原稿第二行';
+        await page.waitForFunction(text => document.querySelector('#draft').value === text, original);
+        await editor.evaluate(node => node.dispatchEvent(new KeyboardEvent('keydown', {
+          key: 'Enter', ctrlKey: true, isComposing: true, bubbles: true, composed: true,
+        })));
+        assert.equal(chatRequests.length, index);
+        assert.equal(await value(), original);
+
+        const shortcutSent = page.waitForResponse(response =>
+          response.request().method() === 'POST' && new URL(response.url()).pathname === '/api/chat');
+        await page.keyboard.down('Control');
+        await page.keyboard.down('Enter');
+        await page.keyboard.down('Enter'); // 长按产生的 repeat 不重复发请求
+        await page.keyboard.up('Enter');
+        await page.keyboard.up('Control');
+        const shortcutResponse = await shortcutSent;
+        assert.ok(shortcutResponse.ok(), await shortcutResponse.text());
+        assert.equal(shortcutResponse.request().postDataJSON().display_text, original);
+        await page.waitForFunction(() => !state.busy);
+        assert.equal(chatRequests.length, index + 1);
+        await page.evaluate(() => newConversation());
+      }
+    } finally {
+      page.off('request', recordChatRequest);
+    }
+
     /* 13. 390px：渲染编辑、键盘、两个矩阵面板都不撑破页面 */
     await page.setViewportSize({width: 390, height: 844});
     await page.evaluate(() => window.mathInputMode.setView('rendered'));
@@ -632,6 +1002,29 @@ const base = process.env.STUDY_QA_URL || 'http://127.0.0.1:8766';
     await page.keyboard.press('Escape');
     await waitPanelClosed();
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+
+    /* 13b. 320px：模式气泡、撤回/重做和发送仍可用且不横向溢出 */
+    await page.setViewportSize({width: 320, height: 844});
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+    for (const selector of ['#draft-mode-rendered', '#draft-mode-source', '#draft-undo', '#draft-redo', '#organize-submit']) {
+      assert.equal(await page.locator(selector).isVisible(), true, selector);
+      const box = await page.locator(selector).boundingBox();
+      assert.ok(box && box.x >= 0 && box.x + box.width <= 321, `${selector} 超出 320px 视口`);
+    }
+    await page.setViewportSize({width: 1360, height: 1000});
+
+    /* 13c. 渲染编辑器不可用：纯文本仍是唯一可编辑视图，渲染按钮禁用 */
+    const noRender = await browser.newPage({viewport: {width: 900, height: 900}});
+    await noRender.route('**/mathlive.min.js*', route => route.abort());
+    await noRender.goto(base);
+    await noRender.waitForFunction(() =>
+      window.mathInputMode && document.querySelector('#draft-mode-rendered')?.disabled === true);
+    assert.equal(await noRender.locator('#draft-mode-source').getAttribute('aria-pressed'), 'true');
+    assert.equal(await noRender.locator('#draft').isVisible(), true);
+    assert.equal(await noRender.locator('#formula-pane').isVisible(), false);
+    await noRender.locator('#draft').fill('纯文本仍可输入 *');
+    assert.equal(await noRender.locator('#draft').inputValue(), '纯文本仍可输入 *');
+    await noRender.close();
 
     /* 14. 未配置模型：AI 区禁用并说明，手动矩阵仍可用 */
     const noConfig = await browser.newPage({viewport: {width: 900, height: 900}});
@@ -730,9 +1123,9 @@ const base = process.env.STUDY_QA_URL || 'http://127.0.0.1:8766';
     assert.equal(await value(), emptyBoundDraft);
 
     // 已填格：格内逐字符左移，格尾 Right 进入同一行下一格起点。
-    // MathLive 初次装载会把矩阵标准化成带空格的源：12 & 34\\ 56 & 78。
+    // MathLive 内部会把矩阵标准化成 `12 & 34\\ 56 & 78`，但用户没有编辑这个公式，
+    // #draft 必须继续保留原始 cursorMatrixDraft（未编辑公式的源码不被改写）。
     const cursorMatrixDraft = '$\\begin{vmatrix}12&34\\\\56&78\\end{vmatrix}$';
-    const normalizedMatrixDraft = '$\\begin{vmatrix}12 & 34\\\\ 56 & 78\\end{vmatrix}$';
     await page.evaluate(() => window.mathInputMode.setView('source'));
     await setDraft(cursorMatrixDraft);
     await page.evaluate(() => window.mathInputMode.setView('rendered'));
@@ -742,13 +1135,13 @@ const base = process.env.STUDY_QA_URL || 'http://127.0.0.1:8766';
     });
     await field.click();
     await visibleKeyboard().waitFor();
-    await page.waitForFunction(expected => document.querySelector('#draft').value === expected, normalizedMatrixDraft);
+    await page.waitForFunction(expected => document.querySelector('#draft').value === expected, cursorMatrixDraft);
     const cell00 = await offsetsOf([0, 0]);
     const cell01 = await offsetsOf([0, 1]);
     assert.ok(cell00 && cell01, '矩阵格子应该可定位');
     assert.deepEqual(await pressKey(cell00.end, 'ArrowLeft'), {position: cell00.end - 1, branch: [0, 0]});
     assert.deepEqual(await pressKey(cell00.end, 'ArrowRight'), {position: cell01.start, branch: [0, 1]});
-    assert.equal(await value(), normalizedMatrixDraft);
+    assert.equal(await value(), cursorMatrixDraft);
 
     // 空格之间仍能继续跨越，不能被逐字符移动卡住。
     // 空格 fixture 的标准化细节更多，装载稳定后取移动前的 #draft，按字节比较。
@@ -1244,8 +1637,267 @@ const base = process.env.STUDY_QA_URL || 'http://127.0.0.1:8766';
     assert.equal(await value(), '');
     await waitFieldEmpty();
 
+    /* 23. 模式气泡：纯文本显式 LaTeX -> 渲染，切换不重写原稿；旧按钮彻底移除。 */
+    assert.equal(await page.locator('#draft-latex').count(), 0);
+    assert.equal(await page.locator('#draft-view-toggle').count(), 0);
+    await page.evaluate(() => window.mathInputMode.setView('source'));
+    await setDraft('left $$x+1$$right');
+    await page.locator('#draft-mode-rendered').click();
+    await page.waitForFunction(() =>
+      Boolean(document.querySelector('#formula-editor-host math-field')?.shadowRoot?.querySelector('.ML__draft-formula')));
+    assert.equal(await value(), 'left $$x+1$$right');
+    assert.equal(await page.locator('#formula-pane').isVisible(), true);
+    assert.equal(await draft.isVisible(), false);
+    await page.locator('#draft-mode-source').click();
+    assert.equal(await value(), 'left $$x+1$$right');
+    assert.equal(await draft.isVisible(), true);
+    // 代码里的显式 LaTeX / 星号在纯文本与渲染之间逐字保留，不自动转公式。
+    const modeCode = '```\ny=x^2 * 2\n```';
+    await setDraft(modeCode);
+    await page.locator('#draft-mode-rendered').click();
+    await page.waitForFunction(() =>
+      window.mathInputMode.decodeLiteralText(document.querySelector('#formula-editor-host math-field').getValue('latex')).includes('y=x^2 * 2'));
+    assert.equal(await value(), modeCode);
+    assert.equal(await mathCount(await value()), 0);
+    await page.locator('#draft-mode-source').click();
+    assert.equal(await value(), modeCode);
+
+    // 旧 LaTeX 按钮的点击打标/空框创建行为已撤掉，不再保留点击用例；
+    // 后面的实际 Enter/选区/复制/历史覆盖仍继续执行。
+
+    // 24. 可视主稿原生复制/剪切：系统剪贴板必须是 #draft 源码，不能是内部标记；
+    // 折叠光标不覆盖剪贴板；剪切一步撤回；粘贴保留显式灰框/空框。
+    const copySample = 'alpha C:\\tmp $HOME "q" [0] != 0\n  indented\n\\(\\frac{1}{2}\\)\n$$x^2$$\n$$$$';
+    await page.evaluate(() => window.mathInputMode.setView('source'));
+    await setDraft(copySample);
+    await page.evaluate(() => window.mathInputMode.setView('rendered'));
+    await page.waitForFunction(() => document.querySelector('#formula-editor-host math-field').getValue('latex').length > 0);
+    await ensureFieldFocus();
+    await page.keyboard.press('Control+A');
+    await page.keyboard.press('Control+C');
+    assert.equal(normalizeClipboard(await readClipboard()), copySample);
+
+    const partialDraft = 'abc C:\\tmp $HOME xyz';    await page.evaluate(() => window.mathInputMode.setView('source'));
+    await setDraft(partialDraft);
+    await page.evaluate(() => window.mathInputMode.setView('rendered'));
+    await page.waitForFunction(text => {
+      const node = document.querySelector('#formula-editor-host math-field');
+      return Boolean(node && window.mathInputMode.decodeLiteralText(node.getValue('latex')).includes('C:'));
+    }, partialDraft);
+    await ensureFieldFocus();
+    await field.evaluate(node => node.executeCommand('moveToMathfieldEnd'));
+    for (let i = 0; i < 4; i += 1) await page.keyboard.press('ArrowLeft');
+    for (let i = 0; i < 12; i += 1) await page.keyboard.press('Shift+ArrowLeft');
+    const selectedPartial = await field.evaluate(node => {
+      const model = node._mathfield.model;
+      const range = node.selection && node.selection.ranges && node.selection.ranges[0];
+      if (!range) return null;
+      return window.mathInputMode.selectedAtomText(model, Math.min(range[0], range[1]), Math.max(range[0], range[1]), true);
+    });
+    assert.equal(selectedPartial, 'C:\\tmp $HOME');
+    await page.keyboard.press('Control+C');
+    assert.equal(await readClipboard(), 'C:\\tmp $HOME');
+    assert.equal(await value(), partialDraft);
+
+    // 普通文本选区的重叠后缀：选 XYZ 粘贴 QXYZ 只能替换，不能保留第二份 XYZ。
+    const overlapDraft = 'left XYZ right';
+    await page.evaluate(() => window.mathInputMode.setView('source'));
+    await setDraft(overlapDraft);
+    await page.evaluate(() => window.mathInputMode.setView('rendered'));
+    await page.waitForFunction(() =>
+      Boolean(document.querySelector('#formula-editor-host math-field')?.getValue('latex').includes('left')));
+    await ensureFieldFocus();
+    await field.evaluate(node => node.executeCommand('moveToMathfieldEnd'));
+    for (let i = 0; i < 6; i += 1) await page.keyboard.press('ArrowLeft');
+    for (let i = 0; i < 3; i += 1) await page.keyboard.press('Shift+ArrowLeft');
+    const selectedOverlap = await field.evaluate(node => {
+      const model = node._mathfield.model;
+      const range = node.selection && node.selection.ranges && node.selection.ranges[0];
+      if (!range) return null;
+      return window.mathInputMode.selectedAtomText(model, Math.min(range[0], range[1]), Math.max(range[0], range[1]), true);
+    });
+    assert.equal(selectedOverlap, 'XYZ');
+    await writeClipboard('QXYZ');
+    await page.keyboard.press('Control+V');
+    await page.waitForFunction(() => document.querySelector('#draft').value === 'left QXYZ right');
+
+    const cutDraft = 'keep C:\\tmp $HOME end';
+    await page.evaluate(() => window.mathInputMode.setView('source'));
+    await setDraft(cutDraft);
+    await page.evaluate(() => window.mathInputMode.setView('rendered'));
+    await page.waitForFunction(text => {
+      const node = document.querySelector('#formula-editor-host math-field');
+      return Boolean(node && window.mathInputMode.decodeLiteralText(node.getValue('latex')).includes('C:'));
+    }, cutDraft);
+    await ensureFieldFocus();
+    await field.evaluate(node => node.executeCommand('moveToMathfieldEnd'));
+    for (let i = 0; i < 4; i += 1) await page.keyboard.press('ArrowLeft');
+    for (let i = 0; i < 12; i += 1) await page.keyboard.press('Shift+ArrowLeft');
+    await writeClipboard('sentinel-before-cut');
+    await page.keyboard.press('Control+X');
+    assert.equal(await readClipboard(), 'C:\\tmp $HOME');
+    await page.waitForFunction(() => document.querySelector('#draft').value === 'keep  end');
+    await page.keyboard.press('Control+z');
+    await page.waitForFunction(text => document.querySelector('#draft').value === text, cutDraft);
+
+    const collapsedDraft = 'collapse sentinel';
+    await page.evaluate(() => window.mathInputMode.setView('source'));
+    await setDraft(collapsedDraft);
+    await page.evaluate(() => window.mathInputMode.setView('rendered'));
+    await page.waitForFunction(() => document.querySelector('#formula-editor-host math-field').getValue('latex').length > 0);
+    await ensureFieldFocus();
+    await field.evaluate(node => node.executeCommand('moveToMathfieldEnd'));
+    await writeClipboard('keep-this-sentinel');
+    await page.keyboard.press('Control+C');
+    assert.equal(await readClipboard(), 'keep-this-sentinel');
+    await page.keyboard.press('Control+X');
+    assert.equal(await readClipboard(), 'keep-this-sentinel');
+    assert.equal(await value(), collapsedDraft);
+
+    // 忙碌/只读时粘贴和 Enter 都不能改动原稿。
+    const readonlyDraft = 'readonly draft sentinel';
+    await page.evaluate(() => window.mathInputMode.setView('source'));
+    await setDraft(readonlyDraft);
+    await page.evaluate(() => window.mathInputMode.setView('rendered'));
+    await page.waitForFunction(() => document.querySelector('#formula-editor-host math-field').getValue('latex').length > 0);
+    await page.evaluate(() => { document.querySelector('#draft').readOnly = true; });
+    await page.waitForFunction(() => {
+      const node = document.querySelector('#formula-editor-host math-field');
+      return Boolean(node && node.readOnly);
+    });
+    await ensureFieldFocus();
+    await writeClipboard('readonly paste sentinel');
+    await page.keyboard.press('Control+V');
+    await page.keyboard.press('Enter');
+    await page.waitForTimeout(80);
+    assert.equal(await value(), readonlyDraft);
+    await page.evaluate(() => { document.querySelector('#draft').readOnly = false; });
+
+    const pasteSample = '前文 \\(\\frac{1}{2}\\) 与 $$x^2$$ / $$$$ 末尾\n';
+    await page.evaluate(() => window.mathInputMode.setView('source'));
+    await setDraft('');
+    await page.evaluate(() => window.mathInputMode.setView('rendered'));
+    await waitFieldEmpty();
+    await ensureFieldFocus();
+    await writeClipboard(pasteSample);
+    await page.keyboard.press('Control+V');
+    await page.waitForFunction(text => document.querySelector('#draft').value === text, pasteSample);
+    assert.ok(!(await value()).includes('ML__draft-formula'));
+    assert.ok(!(await value()).includes('\\placeholder'));
+    const pastedBoxes = await field.evaluate(node =>
+      node.shadowRoot ? node.shadowRoot.querySelectorAll('.ML__draft-formula').length : 0);
+    assert.ok(pastedBoxes >= 2, '显式公式和空公式都要保留灰框');
+    await page.evaluate(() => window.mathInputMode.setView('source'));
+    assert.equal(await value(), pasteSample);
+
+    // 部分公式：只选分子 1，复制/剪切必须只针对实际范围；同一区域粘贴走数学插入。
+    const partialFormulaDraft = 'A $$\\frac{1}{2}$$ Z';
+    await page.evaluate(() => window.mathInputMode.setView('source'));
+    await setDraft(partialFormulaDraft);
+    await page.evaluate(() => window.mathInputMode.setView('rendered'));
+    await page.waitForFunction(() =>
+      Boolean(document.querySelector('#formula-editor-host math-field')?.getValue('latex').includes('\\frac')));
+    await ensureFieldFocus();
+    const partialNumerator = await fractionBranch('above');
+    assert.ok(partialNumerator);
+    await field.evaluate((node, range) => {
+      node.focus();
+      node.selection = {ranges: [range]};
+    }, partialNumerator);
+    await page.keyboard.press('Control+C');
+    assert.equal(await readClipboard(), '1');
+    await writeClipboard('sentinel-before-partial-cut');
+    await page.keyboard.press('Control+X');
+    assert.equal(await readClipboard(), '1');
+    await page.waitForFunction(() => document.querySelector('#draft').value === 'A $$\\frac{}{2}$$ Z');
+    await page.keyboard.press('Control+z');
+    await page.waitForFunction(text => document.querySelector('#draft').value === text, partialFormulaDraft);
+    await page.waitForFunction(() =>
+      Boolean(document.querySelector('#formula-editor-host math-field')?.getValue('latex').includes('\\frac{1}{2}')));
+    await ensureFieldFocus();
+    const partialNumeratorAgain = await fractionBranch('above');
+    assert.ok(partialNumeratorAgain);
+    await field.evaluate((node, range) => {
+      node.focus();
+      node.selection = {ranges: [range]};
+    }, partialNumeratorAgain);
+    await writeClipboard('x+1');
+    await page.keyboard.press('Control+V');
+    await page.waitForFunction(() => document.querySelector('#draft').value === 'A $$\\frac{x+1}{2}$$ Z');
+
+    /* 25. 星号：裸 *、\*、代码 * 在纯文本/渲染直接键入，原文与 DOM 都不能变成
+       \textasteriskcentered；切换、复制和提交 display_text 保持原文。 */
+    await page.evaluate(() => window.mathInputMode.setView('source'));
+    await setDraft('');
+    await page.locator('#draft-mode-rendered').click();
+    await waitFieldEmpty();
+    await ensureFieldFocus();
+    await page.keyboard.type('a*b');
+    await page.waitForFunction(() => document.querySelector('#draft').value === 'a*b');
+    assert.equal(await field.evaluate(node => window.mathInputMode.decodeLiteralText(node.getValue('latex')).includes('a*b')), true);
+    assert.equal((await fieldLatex()).includes('textasteriskcentered'), false);
+    assert.equal(await field.evaluate(node => {
+      const content = node.shadowRoot.querySelector('.ML__content > .ML__latex');
+      return Boolean(content && content.textContent.includes('*'));
+    }), true);
+
+    await page.evaluate(() => window.mathInputMode.setView('source'));
+    await setDraft('');
+    await page.locator('#draft-mode-rendered').click();
+    await waitFieldEmpty();
+    await ensureFieldFocus();
+    await page.keyboard.type('\\*');
+    await page.waitForFunction(() => document.querySelector('#draft').value === '\\*');
+    assert.equal(await field.evaluate(node => window.mathInputMode.decodeLiteralText(node.getValue('latex')).includes('\\*')), true);
+    assert.equal((await fieldLatex()).includes('textasteriskcentered'), false);
+
+    const codeStar = '```\na * b\n```';
+    await page.evaluate(() => window.mathInputMode.setView('source'));
+    await setDraft(codeStar);
+    await page.locator('#draft-mode-rendered').click();
+    await page.waitForFunction(() =>
+      window.mathInputMode.decodeLiteralText(document.querySelector('#formula-editor-host math-field').getValue('latex')).includes('a * b'));
+    assert.equal(await value(), codeStar);
+    assert.equal(await mathCount(await value()), 0);
+    assert.equal((await fieldLatex()).includes('textasteriskcentered'), false);
+
+    await page.locator('#draft-mode-source').click();
+    await setDraft('');
+    await page.waitForFunction(() => document.querySelector('#draft').value === '');
+    await draft.click();
+    await page.keyboard.type('line1');
+    await page.keyboard.press('Enter');
+    await page.keyboard.type('line2 *');
+    await page.waitForFunction(() => document.querySelector('#draft').value === 'line1\nline2 *');
+    await page.locator('#draft-mode-rendered').click();
+    await page.waitForFunction(() =>
+      window.mathInputMode.decodeLiteralText(document.querySelector('#formula-editor-host math-field').getValue('latex')).includes('line2 *'));
+    assert.equal(await value(), 'line1\nline2 *');
+    await ensureFieldFocus();
+    await page.keyboard.press('Control+A');
+    await page.keyboard.press('Control+C');
+    assert.equal(normalizeClipboard(await readClipboard()), 'line1\nline2 *');
+
+    const asteriskDisplay = 'y=x^2 * 2 C:\\tmp $HOME \\*';
+    await page.evaluate(() => window.mathInputMode.setView('source'));
+    await setDraft(asteriskDisplay);
+    await page.evaluate(() => window.mathInputMode.setView('rendered'));
+    await page.waitForFunction(() =>
+      window.mathInputMode.decodeLiteralText(document.querySelector('#formula-editor-host math-field').getValue('latex')).includes('C:'));
+    const asteriskSent = page.waitForResponse(response =>
+      response.request().method() === 'POST' && new URL(response.url()).pathname === '/api/chat');
+    await page.locator('#organize-submit').click();
+    const asteriskResponse = await asteriskSent;
+    const asteriskPayload = asteriskResponse.request().postDataJSON();
+    assert.equal(asteriskPayload.display_text, asteriskDisplay);
+    // message 的既有合同是：固定整理提示 + 两个换行 + 原稿。
+    assert.ok(String(asteriskPayload.message).endsWith(`\n\n${asteriskDisplay}`),
+      'message 必须以原稿收尾');
+    assert.equal(String(asteriskPayload.message).includes('textasteriskcentered'), false);
+    await page.waitForFunction(() => !state.busy);
+
     assert.deepEqual(errors, []);
-    console.log('PASS: 普通文字键入/粘贴/OCR 往返、原文切换、符号公式、矩阵与行列式入口、AI 成功/快速切换/取消、无配置与 390px、网页无方向按钮且实体方向键可导航、微积分模板与空界删除保护、字面符号、隐藏编辑器不越权、历史对话切换后的撤回隔离。');
+    console.log('PASS: 普通文字键入/粘贴/OCR 往返、渲染/纯文本模式气泡、符号公式、矩阵与行列式入口、AI 成功/快速切换/取消、无配置与 390/320px、网页无方向按钮且实体方向键可导航、微积分模板与空界删除保护、字面符号与星号、隐藏编辑器不越权、历史对话切换后的撤回隔离、纯文本显式 LaTeX 渲染灰框。');
   } finally {
     await browser.close();
   }

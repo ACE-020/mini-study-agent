@@ -220,6 +220,26 @@ class UnifiedChatTests(UnifiedBackendTestCase):
         self.assertFalse((self.folder / "exercises.json").exists())
         self.assertFalse((self.folder / "notes.json").exists())
 
+    def test_main_draft_preserves_leading_indent_and_trailing_newline(self):
+        cid = self.create()
+        self.model.push({"role": "assistant", "content": "收到。"})
+        message = "  首行缩进\n正文\n末尾换行\n"
+        response = self.chat(message, cid, display_text=message, preserve_whitespace=True)
+        self.assertEqual(response.status_code, 200, response.get_json())
+        # 模型实际收到的用户消息保留首行缩进与末尾换行。
+        last_request = self.model.requests[-1]
+        user_messages = [item for item in last_request if item.get("role") == "user"]
+        self.assertTrue(user_messages)
+        self.assertEqual(user_messages[-1]["content"], message)
+        # 用户在历史里看到的也是同一份原文；标题由 title_from 自己归一。
+        self.assertEqual(self.detail(cid)["messages"][0]["text"], message)
+
+    def test_preserve_whitespace_is_limited_to_unified_organize(self):
+        cid = self.create()
+        response = self.client.post("/api/chat", json={
+            "message": "  缩进\n", "view": "review", "preserve_whitespace": True})
+        self.assertEqual(response.status_code, 400, response.get_json())
+
     def test_composite_intent_finishes_both_actions_with_one_user_message(self):
         cid = self.create()
         self.model.push(call("save_mistake", MISTAKE),

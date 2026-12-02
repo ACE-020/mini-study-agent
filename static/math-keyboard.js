@@ -1145,7 +1145,7 @@
     if (!(target instanceof Node)) return;
     if (openInstance.panel.contains(target)) return;
     // 输入方式 / ∑ 公式 按钮自己会管理面板，别在它们按下时抢先收起
-    if (target instanceof Element && target.closest && target.closest(".composer-formula-toggle, #draft-view-toggle")) return;
+    if (target instanceof Element && target.closest && target.closest(".composer-formula-toggle, .draft-mode-switch")) return;
     if (instanceHasFocus(openInstance, target)) return;
     if (keepsPanelUntilClick(target)) return;
     close(openInstance);
@@ -1173,7 +1173,7 @@
     if (openInstance && openInstance.kind === "formula" && !openInstance.panel.contains(target)) {
       // 输入方式 / 来源 tab / ∑ 按钮自己管理面板状态（切模式时会主动收起），不要再抢先关一次；
       // 面板刚打开（如点 ∑ 按钮后表单被向下推、这次 click 落到表单外）时的同一次点击也不关。
-      const keepSelector = "#draft-view-toggle, [data-source], .composer-formula-toggle";
+      const keepSelector = ".draft-mode-switch, [data-source], .composer-formula-toggle";
       const justOpened = Date.now() - (openInstance.openedAt || 0) < 700;
       if (!justOpened && !(target.closest && target.closest(keepSelector))) {
         close(openInstance);

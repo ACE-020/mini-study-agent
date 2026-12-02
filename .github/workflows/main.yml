@@ -33,3 +33,7 @@ jobs:
 
       - name: Run delivery checks
         run: python tests/check_delivery.py
+
+  packages:
+    needs: delivery-gate
+    uses: ./.github/workflows/packages.yml

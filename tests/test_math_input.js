@@ -128,9 +128,11 @@ check('plain price does not count as formula', keyboard.planInsert('价格 $5 �
 check('text mode plain english stays plain', api.mixedToLatex('abc', true), 'abc');
 check('text mode plain chinese stays plain', api.mixedToLatex('笔记：第一行', true), '笔记：第一行');
 check('text mode inline formula is delimited', api.mixedToLatex('前文 $x^2$ 后文', true), '前文 $x^2$ 后文');
-check('text mode block formula is delimited', api.mixedToLatex('$$\\frac{1}{x}$$', true), '$$\\frac{1}{x}$$');
-check('text mode newlines become spaces in the field',
-  api.mixedToLatex('第一行\n第二行', true), '第一行 第二行');
+check('text mode block formula is delimited',
+  api.mixedToLatex('$$\\frac{1}{x}$$', true),
+  '$$\\class{ML__draft-formula}{\\frac{1}{x}}$$');
+check('text mode newlines use the visual hard-break marker',
+  api.mixedToLatex('第一行\n第二行', true), '第一行' + api.hardBreak + '第二行');
 check('text mode serialized plain text parses back', api.latexToMixed('abc', true), 'abc');
 check('text mode serialized formula parses back', api.latexToMixed('普通文字 $ x^2 $ 后文', true), '普通文字 $x^2$ 后文');
 check('text mode serialized block parses back', api.latexToMixed('$$ \\frac{1}{x} $$', true), '$$\\frac{1}{x}$$');
@@ -374,6 +376,252 @@ check('overflow: 2px 以内不算横滚', api.contentOverflows(fakeField(774, 77
 check('overflow: 没有 shadowRoot 时安全返回 false', api.contentOverflows({}), false);
 check('overflow: 隐藏字段（0 宽）不误判', api.contentOverflows(fakeField(0, 0)), false);
 check('overflow: 尚未进入回退态', api.overflowFallback(), false);
+
+// 16) 字面输入 / 代码保护：普通文字用非字符标记逐字保真，代码区不参与公式分段。
+const marker = ch => api.encodeLiteralText(ch);
+check('literal backslash uses a literal marker',
+  api.mixedToLatex('C:\\tmp', true), 'C:' + marker('\\') + 'tmp');
+check('literal dollars use a literal marker',
+  api.mixedToLatex('$HOME', true), marker('$') + 'HOME');
+check('literal braces use literal markers',
+  api.mixedToLatex('a{b}c', true), 'a' + marker('{') + 'b' + marker('}') + 'c');
+check('markers round trip back to literal text',
+  api.decodeLiteralText(api.encodeLiteralText('\\tmp\\file $HOME {x}')), '\\tmp\\file $HOME {x}');
+check('literal asterisk uses a literal marker',
+  api.encodeLiteralText('*'), '\uFDE4');
+check('asterisk and backslash-asterisk round trip',
+  api.decodeLiteralText(api.encodeLiteralText('a*b \\*')), 'a*b \\*');
+check('literal placeholder is not an internal escape',
+  api.decodeLiteralText(api.encodeLiteralText('\\placeholder{}')), '\\placeholder{}');
+check('literal textbackslash is not an internal escape',
+  api.decodeLiteralText(api.encodeLiteralText('\\textbackslash{}')), '\\textbackslash{}');
+
+const literalSample = 'C:\\tmp\\file $HOME price $5 and $10; \\$ \\\\ \\placeholder{} \\textbackslash{}';
+check('literal sample round trips through the rendered field',
+  api.latexToMixed(api.mixedToLatex(literalSample, true), true), literalSample);
+check('literal placeholder survives the text-mode parser',
+  api.latexToMixed(api.mixedToLatex('字面 \\placeholder{} 与 \\textbackslash{}', true), true),
+  '字面 \\placeholder{} 与 \\textbackslash{}');
+check('consecutive spaces and tabs survive',
+  api.latexToMixed(api.mixedToLatex('a  b\tc  d', true), true), 'a  b\tc  d');
+check('straight quotes and backticks stay literal',
+  api.latexToMixed(api.mixedToLatex('r"C:\\tmp" 和 `x`', true), true), 'r"C:\\tmp" 和 `x`');
+check('assigned Arabic ligature is never treated as a control',
+  api.latexToMixed(api.mixedToLatex('原文ﷲ结束', true), true), '原文ﷲ结束');
+check('assigned ligature survives raw literal encode/decode',
+  api.decodeLiteralText(api.encodeLiteralText('ﷲ')), 'ﷲ');
+check('assigned presentation forms stay literal',
+  api.decodeLiteralText('\uFDF0\uFDF2\uFDF5\uFDF6\uFDF8'),
+  '\uFDF0\uFDF2\uFDF5\uFDF6\uFDF8');
+
+check('fenced shell code is not parsed as math',
+  api.parseDraft('~~~sh\necho $HOME $x$ $5\n~~~').filter(part => part.type === 'math').length, 0);
+check('fenced math stays code when fenced',
+  api.parseDraft('```\n$x^2$\n```').filter(part => part.type === 'math').length, 0);
+check('inline backtick code is not parsed as math',
+  api.parseDraft('`$x^2$` 后文 $y$').filter(part => part.type === 'math').map(part => part.value), ['y']);
+check('indented code line is not parsed as math',
+  api.parseDraft('    echo $HOME $x$').filter(part => part.type === 'math').length, 0);
+check('pre code is not parsed as math',
+  api.parseDraft('<pre>$HOME $x$</pre> 后 $y$').filter(part => part.type === 'math').map(part => part.value), ['y']);
+const codeSample = '说明 $x^2$\n~~~sh\nC:\\tmp\\file $HOME price $5 and $10; \\$ \\\\ \\placeholder{} \\textbackslash{}\n~~~\n`inline $code$` 结束';
+check('code + formula sample round trips exactly',
+  api.latexToMixed(api.mixedToLatex(codeSample, true), true), codeSample);
+
+// 可视硬换行标记完整往返：Enter 产生的 LF 不再被归一化成空格
+check('hard break marker round trips as LF',
+  api.reconcileDraft('alpha\n\nomega', api.mixedToLatex('alpha\n\nomega', true), true), 'alpha\n\nomega');
+check('leading and trailing hard breaks round trip',
+  api.reconcileDraft('\n开头\n\n结尾\n', api.mixedToLatex('\n开头\n\n结尾\n', true), true),
+  '\n开头\n\n结尾\n');
+// 末尾换行被 Backspace 删除时必须严格反映，不能因为 sameText 忽略空白而保留旧 raw。
+check('deleting a trailing hard break is preserved',
+  api.reconcileDraft('last\n', api.mixedToLatex('last', true), true), 'last');
+check('deleting a middle hard break is preserved',
+  api.reconcileDraft('a\nb', api.mixedToLatex('ab', true), true), 'ab');
+
+// 未编辑的公式沿用原始源码；MathLive 载入后归一成 \frac12 也不能改写 \(\frac{1}{2}\)。
+const preservedFormulaDraft = '前文 \\(\\frac{1}{2}\\) 后文';
+// 模拟 MathLive 载入后的归一表达（它会把 \frac{1}{2} 写成 \frac12）。
+const renderedFormulaLatex = '前文 $\\frac12$ 后文';
+const normalizedMath = ['\\frac12'];
+check('unedited formula keeps the original source with a baseline',
+  api.reconcileDraft(preservedFormulaDraft, renderedFormulaLatex, true, normalizedMath),
+  preservedFormulaDraft);
+check('edited formula follows the rendered expression',
+  api.reconcileDraft(preservedFormulaDraft, '前文 $\\frac13$ 后文', true, normalizedMath),
+  '前文 \\(\\frac13\\) 后文');
+
+check('inside an open fence is code context', api.insideLiteralCode('```sh\nx^'), true);
+check('closed fence is not code context', api.insideLiteralCode('`code` 后 x^'), false);
+check('open inline code is code context', api.insideLiteralCode('`code x^'), true);
+check('closed fence at EOF is not code context', api.insideLiteralCode('```\nx\n```'), false);
+check('closed fence at EOF with newline is not code context', api.insideLiteralCode('```\nx\n```\n'), false);
+check('closed inline code at EOF is not code context', api.insideLiteralCode('`x`'), false);
+check('single opening backtick is code context', api.insideLiteralCode('`'), true);
+check('indented code line at EOF is code context', api.insideLiteralCode('    echo $HOME'), true);
+const fakeModel = {
+  lastOffset: 1,
+  at(index) {
+    return [
+      {mode: 'text', value: api.encodeLiteralText('`')},
+      {mode: 'text', value: 'x'}
+    ][index] || null;
+  }
+};
+check('model text before includes the atom at mf.position',
+  api.modelTextBefore(fakeModel, 0), '`');
+check('a just-typed backtick is code context for paste',
+  api.insideLiteralCode(api.modelTextBefore(fakeModel, 0)), true);
+
+check('empty formula marker is parsed as display math',
+  api.parseDraft('$$$$').filter(part => part.type === 'math').map(part => [part.value, part.block]), [['', true]]);
+check('empty formula renders with a gray-box placeholder',
+  api.mixedToLatex('$$$$', true),
+  '$$\\class{ML__draft-formula}{\\placeholder{}}$$');
+check('empty formula round trips back to $$$$',
+  api.latexToMixed(api.mixedToLatex('$$$$', true), true), '$$$$');
+check('display formula gets the gray-box class',
+  api.mixedToLatex('$$x^2$$', true),
+  '$$\\class{ML__draft-formula}{x^2}$$');
+check('inline formula keeps no gray-box class',
+  api.mixedToLatex('$x^2$', true), '$x^2$');
+check('MathLive-normalized class formula restores display delimiters',
+  api.latexToMixed('A $ \\class{ML__draft-formula}{\\frac{1}{2}} $ Z', true),
+  'A $$\\frac{1}{2}$$ Z');
+check('class formula followed by a digit is still a formula',
+  api.latexToMixed('前文$ \\class{ML__draft-formula}{x} $2后文', true),
+  '前文$$x$$2后文');
+check('MathLive-normalized empty class restores $$$$',
+  api.latexToMixed('A $ \\class{ML__draft-formula}{\\placeholder{}} $ Z', true),
+  'A $$$$ Z');
+check('unedited CJK marked formula keeps the original source',
+  api.reconcileDraft('前文$$选中$$后文',
+    '前文$ \\class{ML__draft-formula}{\\text{选中}} $后文', true, ['\\text{选中}']),
+  '前文$$选中$$后文');
+
+// MathLive 0.111.4：range 端点指向光标前原子，选区是 (start,end]。
+const leftModel = {
+  lastOffset: 10,
+  at(index) {
+    return [
+      {mode: 'text', value: ''}, {mode: 'text', value: 'l'}, {mode: 'text', value: 'e'},
+      {mode: 'text', value: 'f'}, {mode: 'text', value: 't'}, {mode: 'text', value: ' '},
+      {mode: 'text', value: 'r'}, {mode: 'text', value: 'i'}, {mode: 'text', value: 'g'},
+      {mode: 'text', value: 'h'}, {mode: 'text', value: 't'}
+    ][index] || null;
+  }
+};
+check('caret includes the atom at position', api.countTextAtoms(leftModel, 0, 5, true), 5);
+check('caret after the space maps after it',
+  api.draftOffsetForCaret({source: 'left right', parts: api.parseDraft('left right')}, 5, 0), 5);
+check('selection is (start,end]', api.selectedAtomText(leftModel, 5, 10, true), 'right');
+check('plain text has no math runs before caret', api.mathRunsBefore(leftModel, 5, true), 0);
+
+const formulaCaretDoc = {source: 'alpha $x$ omega', parts: api.parseDraft('alpha $x$ omega')};
+check('caret after a formula skips the whole math run',
+  api.draftOffsetForCaret(formulaCaretDoc, 6, 1), 9);
+check('caret before a formula stops at the delimiters',
+  api.draftOffsetForCaret(formulaCaretDoc, 6, 0), 6);
+const formulaModel = {
+  lastOffset: 11,
+  at(index) {
+    const values = [
+      {mode: 'text', value: ''}, {mode: 'text', value: 'a'}, {mode: 'text', value: 'l'},
+      {mode: 'text', value: 'p'}, {mode: 'text', value: 'h'}, {mode: 'text', value: 'a'},
+      {mode: 'text', value: ' '}, {mode: 'math', value: 'x'}, {mode: 'math', value: 'y'},
+      {mode: 'math', value: 'z'}, {mode: 'text', value: ' '}, {mode: 'text', value: 'w'}
+    ];
+    return values[index] || null;
+  }
+};
+check('caret crosses exactly one math run', api.mathRunsBefore(formulaModel, 9, true), 1);
+
+// 既有 \(x\) 紧邻左右：光标在公式前应停在公式前，在公式后应跨过整段公式。
+const inlineFormulaDoc = {source: '左\\(x\\)右', parts: api.parseDraft('左\\(x\\)右')};
+check('caret before inline formula stays before it',
+  api.draftOffsetForCaret(inlineFormulaDoc, 1, 0), 1);
+check('caret after inline formula lands after it',
+  api.draftOffsetForCaret(inlineFormulaDoc, 1, 1), 6);
+const adjacentFormulaModel = {
+  lastOffset: 5,
+  at(index) {
+    const values = [
+      {type: 'first', mode: 'text'},
+      {mode: 'text', value: '左'},
+      {mode: 'math', value: 'x'},
+      {mode: 'math', value: 'y'},
+      {mode: 'math', value: 'z'},
+      {mode: 'text', value: '右'}
+    ];
+    return values[index] || null;
+  }
+};
+check('root first atom is not a math run',
+  api.mathRunsBefore(adjacentFormulaModel, 1, true), 0);
+check('formula after text is one math run',
+  api.mathRunsBefore(adjacentFormulaModel, 4, true), 1);
+
+// 真实 MathLive 的根哨兵带 parent.type="root" 且 parentBranch="body"；
+// 公式内部 first（父级 mord/subsup）则必须计入数学 run。
+const realRootSentinelModel = {
+  lastOffset: 2,
+  at(index) {
+    const values = [
+      {type: 'first', mode: 'text', parent: {type: 'root'}, parentBranch: 'body'},
+      {mode: 'text', value: 'A'},
+      {mode: 'math', value: 'x'}
+    ];
+    return values[index] || null;
+  }
+};
+check('root first with parent root is not a math run',
+  api.mathRunsBefore(realRootSentinelModel, 1, false), 0);
+check('formula after text is one run with real root sentinel',
+  api.mathRunsBefore(realRootSentinelModel, 2, false), 1);
+const formulaFirstModel = {
+  lastOffset: 1,
+  at(index) {
+    const values = [
+      {mode: 'text', value: 'A'},
+      {type: 'first', mode: 'math', parent: {type: 'mord'}, parentBranch: 'body'}
+    ];
+    return values[index] || null;
+  }
+};
+check('formula internal first still starts a math run',
+  api.mathRunsBefore(formulaFirstModel, 1, false), 1);
+
+// 用户自己键入显式定界符时，x^ 后的数字不抢自动上标。
+check('unclosed inline dollar blocks typed power', api.hasUnclosedExplicitMath('$x^'), true);
+check('closed inline dollar does not block typed power', api.hasUnclosedExplicitMath('$x^2$'), false);
+check('unclosed paren math blocks typed power', api.hasUnclosedExplicitMath('\\(x^'), true);
+check('closed paren math does not block typed power', api.hasUnclosedExplicitMath('\\(x^2\\)'), false);
+check('unclosed bracket math blocks typed power', api.hasUnclosedExplicitMath('\\[x^'), true);
+check('closed bracket math does not block typed power', api.hasUnclosedExplicitMath('\\[x^2\\]'), false);
+check('plain text does not block typed power', api.hasUnclosedExplicitMath('x^'), false);
+check('escaped dollar does not block typed power', api.hasUnclosedExplicitMath('\\$x^'), false);
+check('unclosed display dollar blocks typed power', api.hasUnclosedExplicitMath('$$x^'), true);
+
+// 相邻公式之间插入零宽分隔，避免 MathLive 合并成一段 math run。
+const adjacentLatex = api.mixedToLatex('A\\(x\\)$$$$B', true);
+check('adjacent formulas get a zero-width separator', adjacentLatex.includes('\uFDE3'), true);
+check('formula separator never enters the draft',
+  api.decodeLiteralText('x\uFDE3y'), 'xy');
+check('array index brackets stay literal',
+  api.latexToMixed(api.mixedToLatex('obj[0]', true), true), 'obj[0]');
+check('bracket text is encoded and decoded without lbrack commands',
+  api.latexToMixed(api.mixedToLatex('[a] [b]', true), true), '[a] [b]');
+check('user literal lbrack is not decoded as a command',
+  api.decodeLiteralText('\\lbrack'), '\\lbrack');
+check('explicit bracket math keeps its original delimiters',
+  api.reconcileDraft('\\[x^2\\]', api.mixedToLatex('\\[x^2\\]', true), true, ['x^2']),
+  '\\[x^2\\]');
+check('code index and regex brackets stay literal',
+  api.latexToMixed(api.mixedToLatex('xs[0] /[a-z]+$/g', true), true), 'xs[0] /[a-z]+$/g');
+check('not-equal operator stays literal',
+  api.latexToMixed(api.mixedToLatex('a = x != 0 ? 1 : 2;', true), true),
+  'a = x != 0 ? 1 : 2;');
 
 if (process.exitCode) {
   console.error('math input tests failed');
