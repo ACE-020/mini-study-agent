@@ -9,7 +9,7 @@
 (function () {
   "use strict";
 
-  const VERSION = "20261120-home-math";
+  const VERSION = "20261126-mode-switch-ast";
   const FOLLOW_VIEWS = ["organize", "review", "analysis"];
   const DRAFT_PLACEHOLDER = "在这里输入或粘贴原稿，公式会直接排版";
   const FOLLOW_PLACEHOLDER = "点下方符号键输入公式，也可以直接打字";
@@ -30,8 +30,62 @@
     ".ML__content{align-items:start}",
     ".ML__content>.ML__latex{width:100%;min-width:0;max-width:100%;white-space:normal;overflow-wrap:anywhere}",
     ".ML__content>.ML__latex>.ML__base{display:inline;white-space:normal;overflow-wrap:anywhere}",
-    ".ML__content>.ML__latex>.ML__base>.ML__text{white-space:pre-wrap;overflow-wrap:anywhere}"
+    ".ML__content>.ML__latex>.ML__base>.ML__text{white-space:pre-wrap;overflow-wrap:anywhere}",
+    // 正文普通字和 LaTeX 数学段使用同一套字族：拉丁字母、等号和公式不再一边
+    // 无衬线一边衬线。中文仍由 Microsoft YaHei 回退，代码/空格/箭头照常显示。
+    ".ML__content>.ML__latex>.ML__base>.ML__text{font-family:'KaTeX_Main','Cambria Math','Times New Roman','Microsoft YaHei',serif}",
+    // 空态提示和正文占用同一个网格，提示可独立居中，不挤占正文宽度。
+    ".ML__content:has(>[part=placeholder]){display:grid;grid-template-columns:minmax(0,1fr)}",
+    ".ML__content:has(>[part=placeholder])>.ML__latex,.ML__content>[part=placeholder]{grid-area:1/1}",
+    ".ML__content>[part=placeholder]{min-width:0;text-align:center;pointer-events:none}",
+    ".ML__content>[part=placeholder] .ML__latex{display:block;width:100%;white-space:normal}",
+    ".ML__content>[part=placeholder] :is(.ML__base,.ML__cmr){display:inline;white-space:normal}",
+    // 可视硬换行：文本原子里的 U+FDD0 在渲染后换成块级占位，让后续文字换到下一行。
+    // 连续的空行再加一个行高，保证「Enter 两次 = 一条空行」看得见。
+    ".ML__hard-break{display:block;width:0;height:0;line-height:0;overflow:hidden}",
+    ".ML__hard-break.ML__hard-break-gap{height:1.4em}",
+    // 字面标记的显示：连续空格不折叠，Tab 占 4 个字宽，\ $ { } 引号等按原文显示。
+    ".ML__literal-space{white-space:pre-wrap}",
+    ".ML__literal-tab{display:inline-block;width:4ch}",
+    ".ML__literal-char{white-space:pre-wrap}",
+    // 用户显式标记的 $$...$$ 区域：轻灰轮廓，空公式也有可点击面积。
+    ".ML__draft-formula{display:inline-block;box-sizing:border-box;max-width:100%;min-width:56px;min-height:30px;padding:4px 8px;border:1px solid #ddd8ea;border-radius:8px;background:#faf9fd;vertical-align:middle}",
+    ".ML__draft-formula:focus-within{border-color:#b9aee0;background:#f6f3ff}"
   ].join("");
+  // 只存在于 MathLive 文本原子里的字面字符标记。MathLive 的 text 解析会压缩
+  // 连续空格、把 Tab 变空格、把引号变智能引号，也会把 \ { } $ % # & _ ^ ~ 当
+  // LaTeX 命令；所以这些字符一律换成真正的 Unicode 非字符再插入，读回时
+  // 逐字还原。控制码只落在 U+FDD0–U+FDEF（Unicode 保留的非字符区），
+  // 绝不占用阿拉伯文连字等已分配字符；用户原文中的非字符按控制码保留，
+  // 已分配字符（例如 U+FDF2 ﷲ）始终原样往返。
+  const LITERAL_MARKERS = {
+    "\n": "\uFDD0",
+    " ": "\uFDD1",
+    "\t": "\uFDD2",
+    "\\": "\uFDD3",
+    "{": "\uFDD4",
+    "}": "\uFDD5",
+    "$": "\uFDD6",
+    "%": "\uFDD7",
+    "#": "\uFDD8",
+    "&": "\uFDD9",
+    "_": "\uFDDA",
+    "^": "\uFDDB",
+    "~": "\uFDDC",
+    "\"": "\uFDDD",
+    "'": "\uFDDE",
+    "`": "\uFDDF",
+    "[": "\uFDE0",
+    "]": "\uFDE1",
+    "!": "\uFDE2",
+    "*": "\uFDE4"
+  };
+  const LITERAL_CHARS = {};
+  for (const key of Object.keys(LITERAL_MARKERS)) LITERAL_CHARS[LITERAL_MARKERS[key]] = key;
+  const HARD_BREAK = LITERAL_MARKERS["\n"];
+  // 相邻两个公式之间插一个零宽文本原子，防止 MathLive 把 \(x\)$$$$ 合并成一个
+  // math run；它只在渲染串里存在，读回 #draft 时消失。
+  const DRAFT_FORMULA_SEPARATOR = "\uFDE3";
   const DRAFT_MAX_LENGTH = 80000;
   // formula-matrix.js 加载失败时的兜底；正常情况下读取它暴露的 maxSize，
   // 让面板输入上限与 MathLive 的 maxMatrixCols 永远一致。
@@ -43,7 +97,8 @@
   const sourcePanel = document.querySelector("#source-panel");
   const formulaPane = document.querySelector("#formula-pane");
   const formulaHost = document.querySelector("#formula-editor-host");
-  const viewToggle = document.querySelector("#draft-view-toggle");
+  const modeRenderedButton = document.querySelector("#draft-mode-rendered");
+  const modeSourceButton = document.querySelector("#draft-mode-source");
 
   const state = {
     view: VIEW_SOURCE,
@@ -55,10 +110,14 @@
     sourceCursor: { start: 0, end: 0 },
     entries: [],     // 对话补充框的公式编辑器
     docs: new WeakMap(), // <math-field> → 最近一次同步的草稿分段（保留原分隔符与换行）
+    baselines: new WeakMap(), // <math-field> → 载入/上次同步后的公式归一表达，用于判断未编辑公式
     conversationId: null, // 当前编辑器里这份 #draft 属于哪个历史对话
     switching: false,    // 对话切换装载期间忽略 async MathLive input
     overflowFallback: false, // 主页主稿因不可断的超宽公式切到了原文层
     overflowGuarded: false,  // 防止回退切换自身触发下一轮检测
+    decorating: false,       // 正在给 MathLive 文本原子加可视换行，避免观察器自激
+    exactDraftGuard: null, // 公式 Enter 刚写回的精确原文，等待 MathLive async select 静默
+    literalInserting: false, // 字面插入期间屏蔽 beforeinput 重入
     initialized: false,
     fontsConfigured: false,
     scriptRequested: false
@@ -78,6 +137,21 @@
 
   function mainEditorShown() {
     return state.view === VIEW_RENDERED && Boolean(state.field) && Boolean(formulaPane) && isShown(formulaPane);
+  }
+
+  // 给 app.js 的「忙碌时 Ctrl+C 中止」判断用：只有当前真正聚焦的可视公式
+  // 编辑器里有选区时，Ctrl+C 才是标准复制；失焦的旧选区不能拦中止。
+  function hasEditorSelection() {
+    const mf = resolveFocusedEditor();
+    if (!mf) return false;
+    const entry = entryOfField(mf);
+    if (entry ? !followEditorShown(entry) : !(mf === state.field && mainEditorShown())) {
+      return false;
+    }
+    const ranges = mf.selection && mf.selection.ranges;
+    return Boolean(ranges && ranges.some(function (range) {
+      return range[0] !== range[1];
+    }));
   }
 
   function followEditorShown(entry) {
@@ -167,13 +241,69 @@
     return out;
   }
 
-  // 草稿里的 \$ 是字面美元；进 \text{} 前还原成普通字符，写回草稿时再转义。
+  // 草稿里的反斜杠和美元都按字面保留：主稿编辑区不再把 \$ 解释成「转义美元」，
+  // 否则用户键入的字面 \ 会在下一次装载时消失。价格里的 $、\$ 都留在原文里。
   function unescapeDraftText(value) {
-    return String(value == null ? "" : value).replace(/\\\$/g, "$");
+    return String(value == null ? "" : value);
   }
 
   function escapeDraftText(value) {
     return String(value == null ? "" : value).replace(/\$/g, "\\$");
+  }
+
+  // 主稿的普通文字在进入 MathLive 文本模式前逐字换成非字符标记：不经过
+  // LaTeX 命令解析，也不让 MathLive 的 text 序列化改写空格、Tab、引号或 $。
+  // 普通字母/数字/CJK 原样保留；标记读回时逐字还原成草稿原文。
+  function encodeLiteralText(value, atLineStart) {
+    const source = String(value == null ? "" : value).replace(/\r\n?/g, "\n");
+    let out = "";
+    // 传 false 表示这段文字紧跟在公式/正文之后，开头的单个空格不是行首缩进。
+    let previous = atLineStart === false ? "\u0000" : "";
+    for (const ch of source) {
+      if (ch === " ") {
+        // 单个普通空格留给 MathLive 正常排版；行首、连续空格和 Tab 之后的空格
+        // 会被 text 解析压缩，改用标记保留宽度。
+        out += previous === "" || previous === "\n" || previous === " " || previous === "\t"
+          ? LITERAL_MARKERS[" "]
+          : " ";
+        previous = ch;
+        continue;
+      }
+      const marker = LITERAL_MARKERS[ch];
+      if (marker != null) {
+        out += marker;
+        previous = ch;
+        continue;
+      }
+      // 已分配字符（包括 U+FDF2 ﷲ 等）原样保留；只把普通文本字符换成
+      // LITERAL_MARKERS 里的真正非字符控制码。
+      out += ch;
+      previous = ch;
+    }
+    return out;
+  }
+
+  function decodeLiteralText(value) {
+    const source = String(value == null ? "" : value);
+    let out = "";
+    let i = 0;
+    while (i < source.length) {
+      const code = source.codePointAt(i);
+      const ch = source[i];
+      if (code === 0xfde3) {
+        i += 1; // 相邻公式分隔符：只存在于渲染串
+        continue;
+      }
+      if (LITERAL_CHARS[ch] != null) {
+        out += LITERAL_CHARS[ch];
+        i += 1;
+        continue;
+      }
+      // 真正的非字符控制区之外（包括已分配的 U+FDF2 ﷲ 等）一律原样保留。
+      out += ch;
+      i += 1;
+    }
+    return out;
   }
 
   function isEscaped(source, index) {
@@ -208,6 +338,87 @@
     return -1;
   }
 
+  function atLineStart(source, index) {
+    return index === 0 || source[index - 1] === "\n";
+  }
+
+  // 只有这些字符才可能是代码区的开头，避免 parseMixed 对每个字符都切一次后缀、
+  // 在长原稿上变成 O(n²)。围栏可以缩进 0–3 个空格，行首空格也算候选。
+  function mayStartCode(source, i) {
+    const ch = source[i];
+    if (ch === "`" || ch === "<") return true;
+    if (!atLineStart(source, i)) return false;
+    return ch === "~" || ch === " " || ch === "\t";
+  }
+
+  // 代码区域里的 $ / \ 必须留字面，不参与公式分段。代码保护规则与 app.js 的
+  // richProtect / marked 渲染保持一致：围栏代码块、行内反引号、四空格或 Tab
+  // 缩进代码行、<pre>/<code> 标签内容。
+  // 返回 {end, closed}：closed 只对「有明确结束定界符」的围栏/行内代码/标签有效。
+  // 闭合定界符恰好落在文本末尾时 closed=true，不能把它误当成一直延伸到光标的代码；
+  // 四空格缩进行没有结束定界符，按 open 处理（行尾就是代码内容）。
+  function codeSpanInfo(source, i) {
+    if (!mayStartCode(source, i)) return { end: i, closed: false };
+    const rest = source.slice(i);
+    if (atLineStart(source, i)) {
+      const fence = /^( {0,3})(`{3,}|~{3,})/.exec(rest);
+      if (fence) {
+        const char = fence[2][0];
+        const min = fence[2].length;
+        let cursor = source.indexOf("\n", i + fence[0].length);
+        if (cursor < 0) return { end: source.length, closed: false };
+        cursor += 1;
+        while (cursor <= source.length) {
+          const lineEnd = source.indexOf("\n", cursor);
+          const line = source.slice(cursor, lineEnd < 0 ? source.length : lineEnd);
+          const body = line.replace(/^ {0,3}/, "");
+          let run = 0;
+          while (body[run] === char) run += 1;
+          if (run >= min && body.slice(run).trim() === "") {
+            return { end: lineEnd < 0 ? source.length : lineEnd + 1, closed: true };
+          }
+          if (lineEnd < 0) return { end: source.length, closed: false };
+          cursor = lineEnd + 1;
+        }
+        return { end: source.length, closed: false };
+      }
+      if (/^(?: {4}|\t)/.test(rest)) {
+        const lineEnd = source.indexOf("\n", i);
+        return { end: lineEnd < 0 ? source.length : lineEnd, closed: false };
+      }
+    }
+    if (source[i] === "`") {
+      let run = 0;
+      while (source[i + run] === "`") run += 1;
+      const fence = "`".repeat(run);
+      let from = i + run;
+      while (from < source.length) {
+        const end = source.indexOf(fence, from);
+        if (end < 0) return { end: source.length, closed: false };
+        let after = end + run;
+        while (source[after] === "`") after += 1;
+        if (after === end + run) return { end: after, closed: true };
+        from = after;
+      }
+      return { end: source.length, closed: false };
+    }
+    if (source[i] === "<") {
+      const tag = /^<(pre|code)\b/i.exec(rest);
+      if (tag) {
+        const name = tag[1].toLowerCase();
+        const close = source.toLowerCase().indexOf("</" + name + ">", i + tag[0].length);
+        return close < 0
+          ? { end: source.length, closed: false }
+          : { end: close + name.length + 3, closed: true };
+      }
+    }
+    return { end: i, closed: false };
+  }
+
+  function codeSpanEnd(source, i) {
+    return codeSpanInfo(source, i).end;
+  }
+
   // 把草稿拆成 text / math 段。支持 $...$、$$...$$、\(...\)、\[...\]、裸 \begin{...}；
   // 未闭合或转义的定界符都留在文字段里，绝不吞内容。
   function parseMixed(text) {
@@ -219,7 +430,7 @@
     function pushText(end) {
       if (end <= textStart) return;
       const raw = source.slice(textStart, end);
-      parts.push({ type: "text", start: textStart, end, raw, value: unescapeDraftText(raw) });
+      parts.push({ type: "text", start: textStart, end, raw, value: unescapeDraftText(raw), literal: true });
     }
 
     function pushMath(start, end, open, close, contentStart, contentEnd, block) {
@@ -239,6 +450,13 @@
     }
 
     while (i < source.length) {
+      if (mayStartCode(source, i)) {
+        const codeEnd = codeSpanEnd(source, i);
+        if (codeEnd > i) {
+          i = codeEnd;
+          continue;
+        }
+      }
       const ch = source[i];
       if (ch === "\\") {
         if (source.startsWith("\\(", i) || source.startsWith("\\[", i)) {
@@ -269,9 +487,14 @@
         continue;
       }
       if (ch === "$" && !isEscaped(source, i)) {
+        const wrappedEnd = draftFormulaDollarEnd(source, i);
+        if (wrappedEnd >= 0) {
+          pushMath(i, wrappedEnd + 1, i + 1, wrappedEnd, true);
+          continue;
+        }
         if (source.startsWith("$$", i)) {
           const end = findToken(source, i + 2, "$$", false);
-          if (end > i + 2) {
+          if (end >= i + 2) {
             pushMath(i, end + 2, "$$", "$$", i + 2, end, true);
             i = end + 2;
             textStart = i;
@@ -298,24 +521,33 @@
 
   // 混合文本 → 单个 MathLive LaTeX 串。
   // 数学模式字段（对话补充框）：普通文字包 \text{}，公式去定界符后原样。
-  // 文字模式字段（原稿可视编辑）：普通文字原样交给 MathLive 的 text 模式，
-  // 公式显式包 $...$ / $$...$$。text 模式自己会转义 # % & _ { } ^ ~ 等字符。
+  // 文字模式字段（原稿可视编辑）：普通文字按字面逐字转义后交给 MathLive，
+  // 换行用硬换行标记；公式显式包 $...$ / $$...$$。不能让 MathLive 的文本
+  // 序列化充当整篇转义器，否则 \、$、代码围栏会被改写成 LaTeX 命令。
   function mixedToLatex(text, textMode) {
     let out = "";
+    let previousMath = false;
     for (const part of parseMixed(text)) {
       if (part.type === "math") {
         if (textMode) {
+          // 两个公式直接相邻（例如 \(x\)$$$$）时 MathLive 会把它们并成一个
+          // math run；先插零宽文本原子隔开，定界符和两侧正文才不会互相吞并。
+          if (previousMath) out += DRAFT_FORMULA_SEPARATOR;
           const body = mathBody(part.value);
           const display = Boolean(part.block) || isDisplayMath(part.value) || /^\s*\\begin\{/.test(body);
-          out += (display ? "$$" : "$") + body + (display ? "$$" : "$");
+          out += display
+            ? "$$" + wrapDraftFormula(body) + "$$"
+            : "$" + body + "$";
+          previousMath = true;
           continue;
         }
         const environment = /^\s*\\begin\{/.test(part.value);
         out += (part.block && !environment && !isDisplayMath(part.value) ? DISPLAY_STYLE : "") + part.value;
       } else if (part.value) {
         out += textMode
-          ? part.value.replace(/\r\n?/g, "\n").replace(/\n/g, " ")
+          ? encodeLiteralText(part.value, out === "" || out.endsWith("\n"))
           : "\\text{" + escapeText(part.value) + "}";
+        if (textMode) previousMath = false;
       }
     }
     return out;
@@ -347,6 +579,64 @@
     return /^\s*\\displaystyle\b/.test(String(value == null ? "" : value));
   }
 
+  const DRAFT_FORMULA_CLASS = "ML__draft-formula";
+
+  // 显式 $$...$$ 在渲染层套一个可点击的灰框；空公式补占位符撑开面积。
+  // 这两个记号只存在于 MathLive 的渲染串里，#draft 和发送内容永远不含它们。
+  function wrapDraftFormula(body) {
+    const content = String(body == null ? "" : body).trim() ? body : "\\placeholder{}";
+    return "\\class{" + DRAFT_FORMULA_CLASS + "}{" + content + "}";
+  }
+
+  function unwrapDraftFormula(value) {
+    const source = String(value == null ? "" : value);
+    const prefix = "\\class{" + DRAFT_FORMULA_CLASS + "}{";
+    if (!source.startsWith(prefix)) return source;
+    const open = prefix.length - 1;
+    const end = matchBrace(source, open);
+    if (end < 0) return source;
+    return source.slice(open + 1, end) + source.slice(end + 1);
+  }
+
+  // 防御：MathLive 若把两个相邻公式合并，内部 class 可能出现在 math run 中间。
+  // 无论识别是否成功，都先把 class 壳拆掉，绝不让它写进 #draft/发送内容。
+  function stripDraftFormulaArtifacts(value) {
+    const source = String(value == null ? "" : value);
+    const prefix = "\\class{" + DRAFT_FORMULA_CLASS + "}{";
+    let out = "";
+    let i = 0;
+    while (i < source.length) {
+      const index = source.indexOf(prefix, i);
+      if (index < 0) {
+        out += source.slice(i);
+        break;
+      }
+      out += source.slice(i, index);
+      const open = index + prefix.length - 1;
+      const end = matchBrace(source, open);
+      if (end < 0) {
+        out += source.slice(index);
+        break;
+      }
+      out += source.slice(open + 1, end);
+      i = end + 1;
+    }
+    return out;
+  }
+
+  // MathLive 会把显示公式序列化成 `$ \class{...}{...} $`；它后面即使紧跟数字
+  // 也不能套用价格的「$ 后跟数字不是公式」启发式，否则灰框公式会被拆回正文。
+  function draftFormulaDollarEnd(source, index) {
+    const match = /^\$\s*\\class\{ML__draft-formula\}\{/.exec(source.slice(index));
+    if (!match) return -1;
+    const open = index + match[0].length - 1;
+    const close = matchBrace(source, open);
+    if (close < 0) return -1;
+    let cursor = close + 1;
+    while (source[cursor] === " " || source[cursor] === "\t") cursor += 1;
+    return source[cursor] === "$" ? cursor : -1;
+  }
+
   function sameMath(original, current) {
     return mathBody(original).replace(/\s+/g, " ").trim() === mathBody(current).replace(/\s+/g, " ").trim();
   }
@@ -354,6 +644,15 @@
   function sameText(original, current) {
     if (original === current) return true;
     return String(original).replace(/\s+/g, " ").trim() === String(current).replace(/\s+/g, " ").trim();
+  }
+
+  // 文字段有两种来源：草稿原文（parseMixed，只需要处理 \$）和 LaTeX \text{} 内容
+  // （parseLatexParts，带 LaTeX 转义）；文本模式序列化出来的字面文字已经由
+  // unescapeLiteralText 还原，不能再套一次 unescapeText，否则字面的 \textbackslash
+  // 会被二次解码成反斜杠。
+  function textPartValue(part) {
+    if (!part) return "";
+    return part.literal ? String(part.value == null ? "" : part.value) : unescapeText(part.value);
   }
 
   function normalizeWhitespace(value) {
@@ -417,10 +716,16 @@
     return parts;
   }
 
+  // \placeholder 只可能由渲染层为可填空分式补出来，且只应出现在数学段里。
+  // 不能在整篇文本上做替换，否则用户原稿里字面的 \placeholder{} 会被吞掉。
+  function stripPlaceholders(value) {
+    return String(value == null ? "" : value)
+      .replace(/\\placeholder\{\}/g, "")
+      .replace(/\\placeholder(?![A-Za-z])/g, "");
+  }
+
   function parseTextModeLatex(latex) {
     const source = String(latex == null ? "" : latex)
-      .replace(/\\placeholder\{\}/g, "")
-      .replace(/\\placeholder(?![A-Za-z])/g, "")
       // 空字段的幽灵 `$  $` 不能当成文字写回；若它前面没有内容，直接丢掉。
       .replace(/^\s*\$(?!\$)\s*\$(?!\$)\s*/, "");
     const parts = [];
@@ -430,13 +735,30 @@
     function pushText(end) {
       if (end <= textStart) return;
       const raw = source.slice(textStart, end);
-      if (raw !== "") parts.push({ type: "text", value: raw });
+      // MathLive 文本模式序列化出来的普通文字带自己的转义记号（\textbackslash 等），
+      // 这里只按字面还原；literal 标记让后续 reconcile 不再套用 \text{} 的 unescapeText。
+      const value = decodeLiteralText(raw);
+      if (raw !== "" && value !== "") parts.push({ type: "text", value: value, literal: true });
     }
 
     function pushMath(start, end, contentStart, contentEnd, display) {
       pushText(start);
-      const value = source.slice(contentStart, contentEnd).trim();
-      if (value) {
+      const raw = source.slice(contentStart, contentEnd).trim();
+      const candidate = raw.replace(/^\\displaystyle\s*/, "");
+      const body = unwrapDraftFormula(candidate);
+      const wrapped = body !== candidate;
+      const value = stripDraftFormulaArtifacts(decodeLiteralText(stripPlaceholders(body))).trim();
+      if (wrapped) {
+        // \class{ML__draft-formula}{...} 是我们给显式 $$...$$ 加的灰框标记；
+        // 空公式的内部 \placeholder 只是渲染占位，不能进入 #draft。
+        if (/^\s*\\placeholder\{\}\s*$/.test(body)) {
+          parts.push({ type: "math", value: "", display: true });
+        } else {
+          // 显式标记的公式保留完整数学段（含 MathLive 序列化出的 \text{中文}）；
+          // 未编辑时由 baseline + 原始 raw 还原成用户框选的那一段，不拆成正文。
+          parts.push({ type: "math", value: value, display: true });
+        }
+      } else if (value || display) {
         const pieces = value.indexOf("\\text") >= 0 ? splitTextInMath(value, display) : [{ type: "math", value: value, display: Boolean(display) }];
         parts.push.apply(parts, pieces);
       }
@@ -461,9 +783,14 @@
         continue;
       }
       if (ch === "$" && !isEscaped(source, i)) {
+        const wrappedEnd = draftFormulaDollarEnd(source, i);
+        if (wrappedEnd >= 0) {
+          pushMath(i, wrappedEnd + 1, i + 1, wrappedEnd, true);
+          continue;
+        }
         if (source.startsWith("$$", i)) {
           const end = findToken(source, i + 2, "$$", false);
-          if (end > i + 2) {
+          if (end >= i + 2) {
             pushMath(i, end + 2, i + 2, end, true);
             continue;
           }
@@ -506,14 +833,21 @@
 
   function serializeMathPart(part) {
     const display = part.display != null ? part.display : isDisplayMath(part.value);
+    if (!mathBody(part.value).trim() && (display || part.block)) return "$$$$";
     return mathToMixed(part.value, display);
   }
 
   function partsToMixed(parts) {
     let out = "";
     for (const part of parts) {
-      if (part.type === "text") out += escapeDraftText(unescapeText(part.value));
-      else out += serializeMathPart(part);
+      if (part.type === "text") {
+        const value = textPartValue(part);
+        // 草稿原文（literal）本来就是 #draft 的字面内容，写回时不再二次转义；
+        // 只有 LaTeX \text{} 里的文字需要把 $ 转成 \$ 以免被误读成公式。
+        out += part.literal ? value : escapeDraftText(value);
+      } else {
+        out += serializeMathPart(part);
+      }
     }
     return out;
   }
@@ -584,11 +918,13 @@
 
   // 文字段里只有空白被 MathLive 归一化时（例如换行变空格），按非空白字符对齐，
   // 把原文的空白原样保留；用户追加/修改文字时也不吞掉前面的换行。
-  function reconcileTextPart(original, currentText) {
+  function reconcileTextPart(original, currentText, currentLiteral) {
     const originalValue = String(original.value == null ? "" : original.value);
     const current = String(currentText == null ? "" : currentText);
     if (originalValue === current) return original.raw == null ? originalValue : original.raw;
-    if (sameText(originalValue, current)) return original.raw == null ? originalValue : original.raw;
+    // 文本模式的字面段已经用标记无损编码，空白（尤其末尾换行）必须严格比较；
+    // 只在旧的数学模式 \text{} 段保留空白归一兼容。
+    if (!currentLiteral && sameText(originalValue, current)) return original.raw == null ? originalValue : original.raw;
     const mapping = buildTextMapping([{ type: "text", value: originalValue, raw: original.raw }]);
     const segment = mapping.segments[0];
     const rawChar = function (index) {
@@ -623,21 +959,26 @@
       out += current.slice(ci);
       return out;
     }
-    return escapeDraftText(current);
+    return currentLiteral ? current : escapeDraftText(current);
   }
 
   // 段数和类型都没变：逐段对照，未变的段直接复用 raw（保留换行、$ 与 \$）。
-  function reconcileSameShape(doc, parts) {
+  function reconcileSameShape(doc, parts, baseline) {
     let out = "";
+    let mathIndex = 0;
     for (let i = 0; i < parts.length; i += 1) {
       const original = doc.parts[i];
       const part = parts[i];
       if (original.type === "text") {
-        out += reconcileTextPart(original, unescapeText(part.value));
-      } else if (sameMath(original.value, part.value)) {
-        out += original.raw;
+        out += reconcileTextPart(original, textPartValue(part), part.literal);
       } else {
-        out += original.open + mathBody(part.value) + original.close;
+        // 当前表达式仍等于 MathLive 载入后的归一表达：说明用户没动这个公式，
+        // 沿用 #draft 的原始源码（\(\frac{1}{2}\) 不会被改写成 \(\frac12\)）。
+        const rendered = baseline ? baseline[mathIndex] : null;
+        mathIndex += 1;
+        if (rendered != null && sameMath(part.value, rendered)) out += original.raw;
+        else if (sameMath(original.value, part.value)) out += original.raw;
+        else out += original.open + mathBody(part.value) + original.close;
       }
     }
     return out;
@@ -650,7 +991,7 @@
     const currentText = parts.filter(function (part) {
       return part.type === "text";
     }).map(function (part) {
-      return unescapeText(part.value);
+      return textPartValue(part);
     }).join("");
     if (normalizeWhitespace(mapping.text) !== normalizeWhitespace(currentText)) return null;
 
@@ -684,7 +1025,7 @@
     let mathIndex = 0;
     for (const [index, part] of parts.entries()) {
       if (part.type === "text") {
-        const fragment = unescapeText(part.value);
+        const fragment = textPartValue(part);
         let next = matchTextStream(mapping.text, textPos, fragment);
         if (next < 0) return null;
         // 新公式前的字面空格跟前一段文字写回；渲染视图里的换行可能也显示为空格。
@@ -710,7 +1051,7 @@
     return out;
   }
 
-  function reconcileDoc(doc, parts) {
+  function reconcileDoc(doc, parts, baseline) {
     if (!doc) return partsToMixed(parts);
     if (doc.parts.length === parts.length) {
       let sameShape = true;
@@ -720,7 +1061,7 @@
           break;
         }
       }
-      if (sameShape) return reconcileSameShape(doc, parts);
+      if (sameShape) return reconcileSameShape(doc, parts, baseline);
     }
     const anchored = reconcileAnchored(doc, parts);
     return anchored == null ? partsToMixed(parts) : anchored;
@@ -785,6 +1126,101 @@
     };
     apply();
     if (!mf.shadowRoot) window.requestAnimationFrame(apply);
+  }
+
+  // 把文本原子里的字面标记换成真实字符/断行：MathLive 自己仍是单行模型，
+  // 但渲染层在这里显式断行、保留连续空格和 Tab、显示直引号与反斜杠。
+  function decorateHardBreaks(mf) {
+    if (!mf || !mf.shadowRoot || state.decorating) return;
+    state.decorating = true;
+    try {
+      const walker = document.createTreeWalker(mf.shadowRoot, NodeFilter.SHOW_TEXT, null);
+      const nodes = [];
+      while (walker.nextNode()) nodes.push(walker.currentNode);
+      let previousChar = "";
+      for (const node of nodes) {
+        const rawText = node.nodeValue || "";
+        const text = rawText.split(DRAFT_FORMULA_SEPARATOR).join("");
+        if (text !== rawText) node.nodeValue = text;
+        if (!text) continue;
+        let hasMarker = false;
+        for (let i = 0; i < text.length; i += 1) {
+          if (LITERAL_CHARS[text[i]] != null) {
+            hasMarker = true;
+            break;
+          }
+        }
+        if (!hasMarker) {
+          previousChar = text[text.length - 1];
+          continue;
+        }
+        const fragment = document.createDocumentFragment();
+        let last = 0;
+        for (let i = 0; i < text.length; i += 1) {
+          const marker = text[i];
+          const decoded = LITERAL_CHARS[marker];
+          if (decoded == null) {
+            previousChar = marker;
+            continue;
+          }
+          if (i > last) fragment.append(document.createTextNode(text.slice(last, i)));
+          if (marker === HARD_BREAK) {
+            const br = document.createElement("span");
+            br.className = "ML__hard-break";
+            br.setAttribute("aria-hidden", "true");
+            // 行首或连续第二个换行：补一个行高，代表一条空行。
+            if (previousChar === "" || previousChar === HARD_BREAK) br.classList.add("ML__hard-break-gap");
+            fragment.append(br);
+            previousChar = HARD_BREAK;
+          } else if (decoded === " ") {
+            const space = document.createElement("span");
+            space.className = "ML__literal-space";
+            space.textContent = " ";
+            fragment.append(space);
+            previousChar = " ";
+          } else if (decoded === "\t") {
+            const tab = document.createElement("span");
+            tab.className = "ML__literal-tab";
+            tab.setAttribute("aria-hidden", "true");
+            fragment.append(tab);
+            previousChar = "\t";
+          } else {
+            const glyph = document.createElement("span");
+            glyph.className = "ML__literal-char";
+            glyph.textContent = decoded;
+            fragment.append(glyph);
+            previousChar = decoded;
+          }
+          last = i + 1;
+        }
+        if (last < text.length) fragment.append(document.createTextNode(text.slice(last)));
+        if (node.parentNode) node.parentNode.replaceChild(fragment, node);
+      }
+    } catch (error) {
+      /* shadow DOM 不可用时保持原样 */
+    } finally {
+      state.decorating = false;
+    }
+  }
+
+  function observeHardBreaks(mf) {
+    if (!mf || mf.dataset.hardBreakObserved) return;
+    const start = function () {
+      if (!mf.shadowRoot || mf.dataset.hardBreakObserved) return;
+      mf.dataset.hardBreakObserved = "1";
+      decorateHardBreaks(mf);
+      if (typeof MutationObserver !== "function") return;
+      try {
+        const observer = new MutationObserver(function () {
+          decorateHardBreaks(mf);
+        });
+        observer.observe(mf.shadowRoot, { childList: true, subtree: true, characterData: true });
+      } catch (error) {
+        /* 观察不到时只依赖输入后的补装饰 */
+      }
+    };
+    start();
+    if (!mf.shadowRoot) window.requestAnimationFrame(start);
   }
 
   function getLatex(mf) {
@@ -966,7 +1402,7 @@
       }
       if (source.startsWith("$$", i)) {
         const end = findToken(source, i + 2, "$$", false);
-        if (end > i + 2) {
+        if (end >= i + 2) {
           out += "$$" + injectFractionSlots(source.slice(i + 2, end)) + "$$";
           i = end + 2;
           continue;
@@ -1018,6 +1454,11 @@
     // setValue 的 text 解析不会更新 model.mode；这里再收回 text，保证下一次击键
     // 是普通文字而不是数学字符。
     if (textMode) ensureTextMode(mf);
+    snapshotBaseline(mf);
+    decorateHardBreaks(mf);
+    window.requestAnimationFrame(function () {
+      decorateHardBreaks(mf);
+    });
   }
 
   function setReadOnly(mf, flag) {
@@ -1032,6 +1473,25 @@
   function currentMixed(mf) {
     const latex = getLatex(mf);
     return latex === null ? null : latexToMixed(latex, isTextField(mf));
+  }
+
+  function mathValues(parts) {
+    return parts.filter(function (part) {
+      return part.type === "math";
+    }).map(function (part) {
+      return mathBody(part.value).trim();
+    });
+  }
+
+  // MathLive 载入时会把 \(\frac{1}{2}\) 规范化成 \frac12。记住「载入后实际
+  // 渲染成什么」，之后只有当前表达式偏离这个基线，才算用户真的改过公式；
+  // 未编辑的公式继续沿用 #draft 的原始源码，不做全局去括号/规范化。
+  function snapshotBaseline(mf) {
+    if (!mf) return;
+    const latex = getLatex(mf);
+    if (latex === null) return;
+    const parts = isTextField(mf) ? parseTextModeLatex(latex) : parseLatexParts(latex);
+    state.baselines.set(mf, mathValues(parts));
   }
 
   function createEditor(host, textarea, placeholder, defaultMode, options) {
@@ -1089,7 +1549,7 @@
       return textarea ? textarea.value : "";
     }
     const doc = state.docs.get(mf) || parseDoc(textarea ? textarea.value : "");
-    return reconcileDoc(doc, isTextField(mf) ? parseTextModeLatex(latex) : parseLatexParts(latex));
+    return reconcileDoc(doc, isTextField(mf) ? parseTextModeLatex(latex) : parseLatexParts(latex), state.baselines.get(mf));
   }
 
   // 公式编辑器 → textarea：#draft.value 始终是「普通文字 + $...$」
@@ -1107,7 +1567,10 @@
     if (mf === state.field && state.view === VIEW_SOURCE) return;
     const mixed = mixedFromEditor(mf, textarea);
     if (mixed === null || textarea.value === mixed) return;
+    // 真实的字段修改已经同步，不再是公式 Enter 刚写回、等待 async select 的状态。
+    state.exactDraftGuard = null;
     state.docs.set(mf, parseDoc(mixed));
+    snapshotBaseline(mf);
     withSync(function () {
       textarea.value = mixed;
       // 必须派发 input：app.js 的 #draft-count / 发送按钮 / 待发送队列都靠它更新
@@ -1123,6 +1586,7 @@
     const mixed = mixedFromEditor(mf, textarea);
     if (mixed === null || mixed === textarea.value) return;
     state.docs.set(mf, parseDoc(mixed));
+    snapshotBaseline(mf);
     withSync(function () {
       textarea.value = mixed;
       textarea.dispatchEvent(new Event("input", { bubbles: true }));
@@ -1136,16 +1600,15 @@
     ensureMathliveScript();
     state.field = createEditor(formulaHost, draft, DRAFT_PLACEHOLDER, "text", { wrap: true });
     if (!state.field) {
-      // MathLive 没加载成功：保留可编辑的 LaTeX 源，禁用视图切换按钮并说明原因。
-      if (viewToggle) {
-        viewToggle.disabled = true;
-        viewToggle.title = "公式编辑器未就绪，请刷新页面后重试";
+      // MathLive 没加载成功：保留可编辑的纯文本源，禁用渲染按钮并说明原因。
+      if (modeRenderedButton) {
+        modeRenderedButton.disabled = true;
+        modeRenderedButton.title = "公式编辑器未就绪，请使用纯文本";
       }
       return false;
     }
     window.mathInputMode.field = state.field;
     bindRenderedEditing(state.field);
-    if (viewToggle) viewToggle.disabled = false;
     if (window.MutationObserver) {
       // app.js 在 updateButtons() 里设置 #draft.readOnly，这里把只读状态镜像到 MathLive，
       // 同时刷新撤回 / 重做的可用状态（忙碌时两者都禁用）。
@@ -1163,14 +1626,23 @@
     sourcePanel.classList.toggle("draft-view-rendered", rendered);
     sourcePanel.classList.toggle("draft-view-source", !rendered);
     formulaPane.hidden = !rendered;
-    if (!viewToggle) return;
-    viewToggle.textContent = rendered ? "查看原文" : "查看渲染后文字";
-    viewToggle.setAttribute("aria-pressed", rendered ? "false" : "true");
-    viewToggle.title = rendered ? "查看可编辑的 LaTeX 原文" : "查看渲染后的原稿";
-    if (!rendered && state.overflowFallback) {
-      // 自动回退时说明原因：这段内容在渲染态放不下，原文层才是可折行、可编辑的。
-      viewToggle.title =
-        "这段内容里有比输入区更宽的公式，已切到原文：可折行、可编辑，也能继续插符号";
+    const renderUnavailable = !state.field;
+    if (modeRenderedButton) {
+      modeRenderedButton.disabled = renderUnavailable;
+      modeRenderedButton.classList.toggle("is-active", rendered);
+      modeRenderedButton.setAttribute("aria-pressed", rendered ? "true" : "false");
+      modeRenderedButton.title = renderUnavailable
+        ? "渲染编辑器不可用，请使用纯文本"
+        : (rendered ? "当前：渲染公式与文字" : "切换到渲染公式与文字");
+    }
+    if (modeSourceButton) {
+      modeSourceButton.classList.toggle("is-active", !rendered);
+      modeSourceButton.setAttribute("aria-pressed", rendered ? "false" : "true");
+      modeSourceButton.title = rendered ? "切换到纯文本源码" : "当前：纯文本源码";
+      if (!rendered && state.overflowFallback) {
+        modeSourceButton.title =
+          "这段内容里有比输入区更宽的公式，已切到纯文本：可折行、可编辑，也能继续插符号";
+      }
     }
   }
 
@@ -1198,6 +1670,9 @@
   }
 
   function setView(view, options) {
+    if (state.exactDraftGuard != null && draft.value !== state.exactDraftGuard) {
+      state.exactDraftGuard = null;
+    }
     const target = view === VIEW_RENDERED ? VIEW_RENDERED : VIEW_SOURCE;
     if (target === VIEW_RENDERED && !state.field) {
       updateViewUi();
@@ -1229,11 +1704,16 @@
   }
 
   function bindViewToggle() {
-    if (!viewToggle) return;
-    viewToggle.addEventListener("click", function (event) {
-      event.preventDefault();
-      setView(state.view === VIEW_RENDERED ? VIEW_SOURCE : VIEW_RENDERED, { focus: true });
-    });
+    function bind(button, target) {
+      if (!button) return;
+      button.addEventListener("click", function (event) {
+        event.preventDefault();
+        if (button.disabled) return;
+        setView(target, { focus: true });
+      });
+    }
+    bind(modeRenderedButton, VIEW_RENDERED);
+    bind(modeSourceButton, VIEW_SOURCE);
   }
 
   // app.js 在 updateDraft() 末尾调用：把「OCR 写入 / 清空 / 提交后修改」同步进编辑器。
@@ -1246,6 +1726,13 @@
     // 原文视图直接以 textarea 为准；隐藏 MathLive 的装载/归一化只会造成
     // 「异步 input → 覆盖原文和光标」的回路。切回渲染时 setView 会从 textarea 重新装载。
     if (state.view === VIEW_SOURCE) return;
+    // 公式 Enter 刚由 writeDraftSource 精确写回原文；此时 MathLive 的 async
+    // select 可能晚一拍到达，字段序列化还没稳定。只要原文仍是这份精确值，
+    // 就不把 textarea 的 select 当成外部 OCR/历史更新去 setLatex 重投影。
+    if (state.exactDraftGuard != null) {
+      if (draft.value === state.exactDraftGuard) return;
+      state.exactDraftGuard = null;
+    }
     const doc = parseDoc(draft.value);
     if (state.view === VIEW_RENDERED) {
       const currentLatex = getLatex(state.field);
@@ -2139,46 +2626,146 @@
     return insertMathLatex(mf, String(text == null ? "" : text), false);
   }
 
-  // 粘贴 / 回车走这里：先把内容插进 MathLive（换行在字段里显示为空格），
-  // 再用 #draft 的前后公共部分定位插入区间，把原始文本（含换行）写回草稿。
-  // 这样普通录入不会因为 MathLive 的单行文本模式丢掉换行，也不会把整段文字变成 $...$。
+  // 粘贴 / 回车走这里：文字段按字面转义插入 MathLive，换行用硬换行标记；
+  // 公式段仍以数学模式插入。最后用 #draft 的前后公共部分定位插入区间，
+  // 把原始文本（含 LF）逐字写回草稿。这样普通文字不会被 MathLive 的
+  // 文本序列化改写成 \textbackslash、\placeholder{} 之类的命令。
+  // 原子是否在公式里（含 \text 和空灰框 class 分组）。MathLive 对空灰框可能
+  // 报 mode=text，因此不能只看 mode：非文本原子（placeholder/class 等）也属于
+  // 数学结构。普通正文返回 -1。
+  function mathRunIndexAt(model, offset, plain) {
+    const atom = model.at(offset);
+    if (!atom || isRootFirstAtom(atom)) return -1;
+    if (mappingTextAtom(atom, plain)) return -1;
+    return mathRunsBefore(model, offset, plain);
+  }
+
+  // 粘贴是否落在同一个既有数学区域：折叠光标要求前一个原子和后一个原子在
+  // 同一个 math run；选区要求首尾选中原子在同一个非空 run。正文、跨区域
+  // 返回 false。
+  function selectionInsideMathRegion(mf) {
+    const model = modelFor(mf);
+    const ranges = mf.selection && mf.selection.ranges;
+    if (!model || !ranges || ranges.length !== 1) return false;
+    let start = Number(ranges[0][0]);
+    let end = Number(ranges[0][1]);
+    if (!Number.isFinite(start) || !Number.isFinite(end)) return false;
+    if (end < start) {
+      const swap = start;
+      start = end;
+      end = swap;
+    }
+    const plain = (state.docs.get(mf) || { parts: [] }).parts.every(function (part) {
+      return part.type !== "math";
+    });
+    const doc = state.docs.get(mf);
+    const hasMathPart = run => Boolean(doc && mathPartByIndex(doc, run - 1));
+    if (start === end) {
+      const previous = mathRunIndexAt(model, start, plain);
+      const next = mathRunIndexAt(model, start + 1, plain);
+      return previous > 0 && previous === next && hasMathPart(previous);
+    }
+    const first = mathRunIndexAt(model, start + 1, plain);
+    const last = mathRunIndexAt(model, end, plain);
+    return first > 0 && first === last && hasMathPart(first);
+  }
+
+  function draftCaretOffset(mf) {
+    const model = modelFor(mf);
+    const ranges = mf.selection && mf.selection.ranges;
+    if (!model || !ranges || ranges.length !== 1 || ranges[0][0] !== ranges[0][1]) return null;
+    const doc = state.docs.get(mf);
+    if (!doc) return null;
+    const plain = doc.parts.every(function (part) {
+      return part.type !== "math";
+    });
+    const position = Number(ranges[0][0]);
+    if (!Number.isFinite(position)) return null;
+    return draftOffsetForCaret(
+      doc,
+      countTextAtoms(model, 0, position, plain),
+      mathRunsBefore(model, position, plain)
+    );
+  }
+
   function insertMixedRaw(text, mf) {
     const value = String(text == null ? "" : text);
     if (!mf || !value || state.view !== VIEW_RENDERED) return false;
+    // 只读/忙碌原稿：粘贴与物理 Enter 都不得改动；复制/剪切仍由上层处理，
+    // 剪切在只读时只复制、不删除。
+    if (!draft || draft.readOnly || draft.disabled || mf.readOnly) return false;
+    // 零按键间隔时，上一段文字可能还排在 MathLive 的 input 队列里，尚未回写
+    // #draft；先同步一次再取 before，否则回车前的 alpha 会被 CSS/队列吃掉。
+    // 这里只消费已进入 model 的内容，不会用旧的粘贴原文覆盖 textarea。
+    commitEditorValue(mf, draft);
     const before = draft.value;
-    const parts = parseMixed(value);
+    // 光标已经在代码围栏 / 行内代码里时，粘贴内容整段按字面处理：不能只看
+    // 粘贴字符串本身，否则代码块里的 $x^2$ 会被当成新公式并排成数学。
+    const model = modelFor(mf);
+    const ranges = mf.selection && mf.selection.ranges;
+    const caret = ranges && ranges[0] ? Number(ranges[0][0]) : mf.position;
+    const selectionEnd = ranges && ranges[0] ? Number(ranges[0][1]) : caret;
+    // 选区起点或终点任一落在现有代码区，就整段粘贴按字面处理（含替换选区）；
+    // 只 Parse 粘贴字符串本身会把代码里的 $x^2$ 排成公式。
+    const pastedInCode = Boolean(model && (
+      insideLiteralCode(modelTextBefore(model, caret, 8000)) ||
+      insideLiteralCode(modelTextBefore(model, selectionEnd, 8000))
+    ));
+    const parts = pastedInCode ? [{ type: "text", value }] : parseMixed(value);
     if (!parts.length) return false;
+    // 明确在同一数学区域（例如分式分子/空灰框）时走 MathLive 数学插入；
+    // mf.mode 可能仍是 text，不能用它判断。
+    const mathContext = !pastedInCode && value !== "\n" && selectionInsideMathRegion(mf);
+    const hasSelection = Boolean(ranges && ranges.length === 1 && ranges[0][0] !== ranges[0][1]);
+    // 插入前先取准确的原文选区；部分公式内部没有准确源码范围，交给实际序列化。
+    const preRange = hasSelection ? draftRangeForModelSelection(mf) : null;
+    const exactRange = preRange && preRange.from != null ? preRange : null;
+    const caretOffset = hasSelection ? null : draftCaretOffset(mf);
     withSync(function () {
-      for (const part of parts) {
-        if (part.type === "math") {
-          forceMathMode(mf);
-          mf.insert(part.value, { format: "latex", mode: "math" });
-          ensureTextMode(mf);
-        } else if (part.value) {
-          ensureTextMode(mf);
-          // MathLive 单行字段没有换行原子：用等量空格占位，原始换行由下方
-          // 公共前后缀对齐写回 #draft，后续追加文字仍能按空白对齐保留换行。
-          const fieldText = part.value.replace(/\r\n?/g, "\n").replace(/\n/g, " ");
-          mf.insert(fieldText, { format: "text", mode: "text" });
-        }
+      if (pastedInCode) {
+        ensureTextMode(mf);
+        mf.insert(encodeLiteralText(value, false), { format: "latex", mode: "text" });
+        return;
       }
+      if (mathContext) {
+        mf.insert(value, { format: "latex", mode: "math" });
+        return;
+      }
+      ensureTextMode(mf);
+      // 粘贴走与装载相同的渲染投影：显式 $$...$$ 仍带灰框 class，空 $$$$ 用
+      // 占位符撑开，正文/代码仍按字面标记；不能把 math 段裸插进 MathLive，
+      // 否则显示公式会退化成 $...$，空框直接消失。
+      mf.insert(prepareFractionSlots(mixedToLatex(value, true), true), {
+        format: "latex",
+        mode: "text"
+      });
     });
-    const after = mixedFromEditor(mf, draft);
-    if (after === null) return false;
-    let prefix = 0;
-    while (prefix < before.length && prefix < after.length && before[prefix] === after[prefix]) prefix += 1;
-    let suffix = 0;
-    while (
-      suffix < before.length - prefix &&
-      suffix < after.length - prefix &&
-      before[before.length - 1 - suffix] === after[after.length - 1 - suffix]
-    ) {
-      suffix += 1;
+    if (mathContext) {
+      // 公式内部实际插入后以 MathLive 的真实修改为准；不再按粘贴字符串做
+      // 前后缀 diff（x+1 末尾的 1 会和旧分子重叠）。
+      handleFieldChange(mf, draft);
+      scheduleHeightSync();
+      return true;
     }
-    const next = before.slice(0, prefix) + value + before.slice(before.length - suffix);
+    let from;
+    let to;
+    if (exactRange) {
+      from = exactRange.from;
+      to = exactRange.to;
+    } else if (caretOffset != null) {
+      from = caretOffset;
+      to = caretOffset;
+    } else {
+      // 没有可靠原文范围（跨区域/异常结构）：直接采用 MathLive 实际序列化。
+      handleFieldChange(mf, draft);
+      scheduleHeightSync();
+      return true;
+    }
+    const next = before.slice(0, from) + value + before.slice(to);
     if (next.length > DRAFT_MAX_LENGTH) return false;
     state.docs.set(mf, parseDoc(next));
-    state.sourceCursor = { start: prefix + value.length, end: prefix + value.length };
+    snapshotBaseline(mf);
+    state.sourceCursor = { start: from + value.length, end: from + value.length };
     state.suppressExternalSync = true;
     try {
       withSync(function () {
@@ -2198,12 +2785,652 @@
     return true;
   }
 
+  // 直接把精确原文写回 textarea / docs / baseline。用于插入位置已有确定 raw
+  // range 的场景，避免经过 MathLive 序列化时把 LF 和 separator 重新组合。
+  function writeDraftSource(mf, next, caret) {
+    if (!draft || typeof next !== "string" || next.length > DRAFT_MAX_LENGTH) return false;
+    const at = Math.max(0, Math.min(Number(caret) || 0, next.length));
+    state.docs.set(mf, parseDoc(next));
+    snapshotBaseline(mf);
+    state.sourceCursor = { start: at, end: at };
+    // 在 setSelectionRange 之前记录精确值：Chrome 可能稍后异步派发 select，
+    // 该事件不能把尚未稳定的 MathLive 序列化反投影回来。
+    state.exactDraftGuard = next;
+    state.suppressExternalSync = true;
+    try {
+      withSync(function () {
+        draft.value = next;
+        try {
+          draft.setSelectionRange(at, at);
+        } catch (error) {
+          /* 忽略 */
+        }
+        draft.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+    } finally {
+      state.suppressExternalSync = false;
+    }
+    return true;
+  }
+
+  // 在 beforeinput 里调用 mf.insert 会重入 MathLive 的输入通知链，浏览器实测会把
+  // 普通字母全部吞掉。这里用内层 guard 暂时静默 model 通知，插入完成后由
+  // handleFieldChange 显式读回并同步 #draft，不依赖 MathLive 触发的 input 事件。
+  function insertLiteralText(mf, data, options) {
+    if (!mf || data == null || data === "") return false;
+    if (state.literalInserting) return false;
+    state.literalInserting = true;
+    let ok = false;
+    let model = null;
+    let previousSilence = null;
+    try {
+      const internal = mf._mathfield;
+      model = internal && internal.model ? internal.model : null;
+      if (model) {
+        previousSilence = model.silenceNotifications;
+        model.silenceNotifications = true;
+      }
+      ok = mf.insert(encodeLiteralText(data), {
+        format: "latex",
+        mode: "text",
+        insertionMode: "replaceSelection"
+      });
+    } catch (error) {
+      ok = false;
+    } finally {
+      if (model) model.silenceNotifications = previousSilence;
+      state.literalInserting = false;
+    }
+    if (ok) {
+      // 静默通知后显式补一次渲染，让刚插入的标记/文字立刻出现在可视区。
+      try {
+        const internal = mf._mathfield;
+        if (internal && typeof internal.render === "function") internal.render();
+      } catch (error) {
+        /* 版本没有内部 render 时依赖下一次输入重绘 */
+      }
+      if (!state.syncing && !state.switching && mainEditorShown()) {
+        let written = false;
+        if (options && typeof options.next === "string") {
+          written = writeDraftSource(mf, options.next, options.caret);
+        }
+        if (!written) handleFieldChange(mf, draft);
+        scheduleHeightSync();
+      }
+    }
+    return ok;
+  }
+
+  // 光标所在公式（top-level math run）的最后一个原子。Enter 只在这个原子之后
+  // 换行，绝不在指数/分子等内部槽位插 LF。
+  function mathRunEndAtom(model, position, plain) {
+    const run = mathRunIndexAt(model, position, plain);
+    if (run <= 0) return null;
+    const last = Math.max(0, Number(model.lastOffset) || 0);
+    let end = Math.max(0, Math.min(Number(position) || 0, last));
+    while (end < last) {
+      const next = model.at(end + 1);
+      if (!next || isRootFirstAtom(next) || mappingTextAtom(next, plain)) break;
+      end += 1;
+    }
+    return end;
+  }
+
+  // 数学模式里的普通 Enter：先退到当前公式末尾，再切正文插入硬换行标记。
+  // 公式源码、灰框和公式后的正文都不动；后续键入落在 LF 之后。
+  function insertMathLineBreak(mf) {
+    if (!draft || draft.readOnly || draft.disabled || mf.readOnly) return false;
+    const model = modelFor(mf);
+    if (!model) return false;
+    // 先消费排队键入，再按最新原文取公式结束位置。
+    commitEditorValue(mf, draft);
+    const before = draft.value;
+    // 追加 LF 会超上限时，必须在改动 MathLive 前停住。
+    if (before.length >= DRAFT_MAX_LENGTH) return false;
+    const doc = state.docs.get(mf);
+    if (!doc) return false;
+    const plain = doc.parts.every(function (part) {
+      return part.type !== "math";
+    });
+    const ranges = mf.selection && mf.selection.ranges;
+    const candidates = [Number(mf.position)];
+    if (ranges && ranges[0]) {
+      candidates.push(Number(ranges[0][0]), Number(ranges[0][1]));
+    }
+    let runIndex = 0;
+    let endAtom = null;
+    for (const position of candidates) {
+      if (!Number.isFinite(position)) continue;
+      const run = mathRunIndexAt(model, position, plain);
+      if (run <= 0) continue;
+      const end = mathRunEndAtom(model, position, plain);
+      if (end != null) {
+        runIndex = run;
+        endAtom = end;
+        break;
+      }
+    }
+    if (endAtom == null) return false;
+    // raw math part 的 end 是权威插入点；直接写回精确原文，避免相邻公式的
+    // separator/LF 在 MathLive 序列化时互相吞掉或挪动空格。
+    const part = mathPartByIndex(doc, runIndex - 1);
+    if (!part || !Number.isFinite(part.end)) return false;
+    const next = before.slice(0, part.end) + "\n" + before.slice(part.end);
+    if (next.length > DRAFT_MAX_LENGTH) return false;
+    const exact = { next: next, caret: part.end + 1 };
+    state.typedPower = null;
+    try {
+      mf.position = endAtom;
+      mf.selection = { ranges: [[endAtom, endAtom]] };
+    } catch (error) {
+      return false;
+    }
+    // 空灰框的占位符是 class 分组内部原子；End 后仍可能留在 \text 分组里。
+    // 官方 moveAfterParent 退出这一层，再切正文插入。
+    if (part && String(part.value == null ? "" : part.value) === "") {
+      try {
+        mf.executeCommand("moveAfterParent");
+      } catch (error) {
+        /* 命令不可用时仍按末尾原子尝试 */
+      }
+    }
+    ensureTextMode(mf);
+    return insertLiteralText(mf, "\n", exact);
+  }
+
+  // 只有 MathLive 文本路径真的会改写的字符才拦截；普通字母/数字/CJK 继续走
+  // MathLive 原生输入，避免多一层重入风险。lbrace/rbrace 是 Hs() 的已知误伤
+  // （整串 insertText 才会触发，逐字键入不会）。
+  const LITERAL_INPUT_PATTERN = /[\s\\${}%#&_^~"'`\[\]!*]|lbrace|rbrace/;
+
+  function needsLiteralInput(data) {
+    return typeof data === "string" && LITERAL_INPUT_PATTERN.test(data);
+  }
+
+  // 取光标前的字面文字（最多 limit 个原子）。MathLive 的 mf.position 指向
+  // 光标前一个原子，所以要把 position 本身也包含进来；否则刚键入的开反引号
+  // 会被漏掉，紧接着粘贴就会误判为普通正文。
+  function modelTextBefore(model, position, limit) {
+    const last = Math.min(Math.max(0, Number(position) || 0), Math.max(0, model.lastOffset || 0));
+    const stop = Math.max(0, last - (limit == null ? 600 : limit) + 1);
+    let out = "";
+    for (let i = stop; i <= last; i += 1) {
+      const atom = model.at(i);
+      if (!atom || typeof atom.value !== "string") continue;
+      out += decodeLiteralText(atom.value);
+    }
+    return out;
+  }
+
+  // 光标前最后一个代码区一直延伸到光标处，说明现在正在代码里：x^2 不自动转公式。
+  function insideLiteralCode(text) {
+    const source = String(text == null ? "" : text);
+    let i = 0;
+    while (i < source.length) {
+      if (mayStartCode(source, i)) {
+        const info = codeSpanInfo(source, i);
+        if (info.end > i) {
+          // 未闭合（或缩进行）一直延伸到光标 -> 光标在代码里；
+          // 已闭合且结束恰在末尾 -> 光标在关闭定界符之后，不算代码。
+          if (info.end >= source.length) return !info.closed;
+          i = info.end;
+          continue;
+        }
+      }
+      i += 1;
+    }
+    return false;
+  }
+
+  /* ---------- 选区转 LaTeX ---------- */
+
+  // 只有顶层的普通文本原子能直接标成公式；公式内部的 \text 原子不算，
+  // 否则在公式里再选一小段会变成 $...$ 套 $...$。
+  function isTopLevelTextAtom(atom) {
+    if (!atom || atom.mode !== "text" || typeof atom.value !== "string") return false;
+    let node = atom.parent;
+    while (node) {
+      if (node.mode && node.mode !== "text") return false;
+      node = node.parent;
+    }
+    return true;
+  }
+
+  // MathLive 0.111.4 的 range 端点语义：模型偏移指向「光标前一个原子」。
+  // 折叠光标 [p,p] 表示光标在原子 p 之后；选区 [start,end] 选中的是
+  // start+1 … end 这些原子。这里统一按这个确定语义计数，不再猜端点。
+  function mappingTextAtom(atom, plain) {
+    if (plain) return Boolean(atom && atom.mode === "text" && typeof atom.value === "string");
+    return isTopLevelTextAtom(atom);
+  }
+
+  // 统计 [from,end] 范围内（含端点）的顶层文本字符数；公式原子跳过。
+  function countTextAtoms(model, from, to, plain) {
+    const first = Math.max(0, Number(from));
+    const last = Math.min(Number(to), Math.max(0, model.lastOffset || 0));
+    let count = 0;
+    for (let i = first; i <= last; i += 1) {
+      const atom = model.at(i);
+      if (mappingTextAtom(atom, plain)) count += decodeLiteralText(atom.value).length;
+    }
+    return count;
+  }
+
+  // 选区 start+1 … end 的文本；含非文本原子时返回 null（由公式提升逻辑处理）。
+  function selectedAtomText(model, start, end, plain) {
+    let text = "";
+    for (let i = start + 1; i <= end; i += 1) {
+      const atom = model.at(i);
+      if (!mappingTextAtom(atom, plain)) return null;
+      text += decodeLiteralText(atom.value);
+    }
+    return text;
+  }
+
+  // MathLive 根部的 first 是哨兵：真实结构为 parent.type === "root"，
+  // 且 parentBranch === "body"；不能只凭 parentBranch 判断。兼容旧 mock
+  // （完全没有 parent）时也保留原来的跳过行为，但公式内部 first 的父级
+  // 是 mord/subsup 等，绝不能跳过。
+  function isRootFirstAtom(atom) {
+    if (!atom || atom.type !== "first") return false;
+    const parent = atom.parent;
+    if (!parent) return true;
+    return parent.type === "root";
+  }
+
+  // 光标前完整跨过的公式段数；用于区分光标在公式前还是公式后。
+  function mathRunsBefore(model, position, plain) {
+    let runs = 0;
+    let inMath = false;
+    const last = Math.min(Number(position), Math.max(0, model.lastOffset || 0));
+    for (let i = 0; i <= last; i += 1) {
+      const atom = model.at(i);
+      if (!atom) continue;
+      if (isRootFirstAtom(atom)) continue;
+      if (mappingTextAtom(atom, plain)) {
+        inMath = false;
+      } else if (!inMath) {
+        runs += 1;
+        inMath = true;
+      }
+    }
+    return runs;
+  }
+
+  function mathPartAtTextIndex(doc, charIndex) {
+    let cursor = 0;
+    for (const part of doc.parts) {
+      if (part.type === "text") {
+        cursor += String(part.value == null ? "" : part.value).length;
+        continue;
+      }
+      if (cursor === charIndex) return part;
+    }
+    return null;
+  }
+
+  function mathPartByIndex(doc, index) {
+    let count = 0;
+    for (const part of doc.parts) {
+      if (part.type !== "math") continue;
+      if (count === index) return part;
+      count += 1;
+    }
+    return null;
+  }
+
+  function insideMathBoundary(model, offset, plain) {
+    const atom = model.at(offset);
+    const next = model.at(offset + 1);
+    if (!atom || !next || isRootFirstAtom(atom) || isRootFirstAtom(next)) return false;
+    return !mappingTextAtom(atom, plain) && !mappingTextAtom(next, plain);
+  }
+
+  // 部分落在公式内部的选区：MathLive 官方范围序列化才是实际选中的内容；
+  // 去掉外层 $...$、灰框 class、占位符和内部字面控制码，绝不把控件码写出。
+  function partialSelectionLatex(mf, start, end) {
+    let raw = null;
+    try {
+      raw = mf.getValue(start, end, "latex");
+    } catch (error) {
+      raw = null;
+    }
+    if (typeof raw !== "string") {
+      try {
+        raw = mf.getValue([start, end], "latex");
+      } catch (error) {
+        raw = null;
+      }
+    }
+    if (typeof raw !== "string") return null;
+    let value = raw.trim();
+    const pairs = [["$$", "$$"], ["$", "$"], ["\\[", "\\]"], ["\\(", "\\)"]];
+    for (const pair of pairs) {
+      if (value.startsWith(pair[0]) && value.endsWith(pair[1]) &&
+          value.length >= pair[0].length + pair[1].length) {
+        value = value.slice(pair[0].length, value.length - pair[1].length).trim();
+        break;
+      }
+    }
+    value = stripDraftFormulaArtifacts(decodeLiteralText(stripPlaceholders(value))).trim();
+    value = value.replace(/^\\displaystyle\s*/, "").trim();
+    return value || null;
+  }
+
+  // 任意 MathLive 选区 -> #draft 原始源码范围。文本边界精确；选区端点落在
+  // 公式内部时扩到整条公式源码；跨公式时保留中间公式和文本源码。
+  function draftRangeForModelSelection(mf) {
+    const model = modelFor(mf);
+    const ranges = mf.selection && mf.selection.ranges;
+    if (!model || !ranges || ranges.length !== 1) return null;
+    let start = Number(ranges[0][0]);
+    let end = Number(ranges[0][1]);
+    if (!Number.isFinite(start) || !Number.isFinite(end) || end === start) return null;
+    if (end < start) {
+      const swap = start;
+      start = end;
+      end = swap;
+    }
+    const doc = state.docs.get(mf);
+    if (!doc) return null;
+    const plain = doc.parts.every(function (part) {
+      return part.type !== "math";
+    });
+    // 全选：直接复制整份 #draft 原文，避免任何模型偏移误差。
+    if (start <= 0 && end >= Math.max(0, model.lastOffset || 0)) {
+      return draft.value ? { from: 0, to: draft.value.length } : null;
+    }
+    // 纯文本分支：与原文按钮/普通选区使用同一套字符映射，先把控制码还原成原文。
+    const selectedText = selectedAtomText(model, start, end, plain);
+    if (selectedText != null) {
+      const before = countTextAtoms(model, 0, start, plain);
+      const after = countTextAtoms(model, 0, end, plain);
+      const direct = draftTextRangeForChars(doc, before, after);
+      if (direct && draft.value.slice(direct.from, direct.to) === selectedText) return direct;
+    }
+    const insideStart = insideMathBoundary(model, start, plain);
+    const insideEnd = insideMathBoundary(model, end, plain);
+    if (insideStart || insideEnd) {
+      // 端点落在公式内部：复制实际范围（例如分母里选中的 1），而不是整条公式；
+      // 剪切随后删除同一 MathLive 选区，两者内容一致。
+      const partial = partialSelectionLatex(mf, start, end);
+      return partial == null ? null : { text: partial };
+    }
+    // 端点看似在公式边界、但整个选区仍在同一数学容器内：用范围 LaTeX 区分
+    // 「整条公式」（与载入基线相同，保留原文定界符）和「公式内子表达式」。
+    if (selectionInsideMathRegion(mf)) {
+      const partial = partialSelectionLatex(mf, start, end);
+      if (partial == null) return null;
+      const baseline = state.baselines.get(mf) || [];
+      const wholeFormula = baseline.some(function (body) {
+        return sameMath(body, partial);
+      });
+      if (!wholeFormula) return { text: partial };
+    }
+    const textStart = countTextAtoms(model, 0, start, plain);
+    const mathStart = mathRunsBefore(model, start, plain);
+    const textEnd = countTextAtoms(model, 0, end, plain);
+    const mathEnd = mathRunsBefore(model, end, plain);
+    let from;
+    let to;
+    if (insideStart) {
+      const part = mathPartByIndex(doc, mathStart - 1);
+      from = part ? part.start : null;
+    } else {
+      from = draftOffsetForCaret(doc, textStart, mathStart);
+    }
+    if (insideEnd) {
+      const part = mathPartByIndex(doc, mathEnd - 1);
+      to = part ? part.end : null;
+    } else {
+      to = draftOffsetForCaret(doc, textEnd, mathEnd);
+    }
+    if (from == null || to == null) return null;
+    from = Math.max(0, Math.min(from, draft.value.length));
+    to = Math.max(0, Math.min(to, draft.value.length));
+    return to > from ? { from: from, to: to } : null;
+  }
+
+  // 顶层文本字符序号 -> #draft 的原始偏移。文本段的 value 与 raw 一一对应；
+  // 选区只可能在单个 text 段内（跨公式已被 modelSelectionText 拒绝）。
+  function draftTextRangeForChars(doc, fromChar, toChar) {
+    let cursor = 0;
+    for (const part of doc.parts) {
+      if (part.type !== "text") continue;
+      const value = String(part.value == null ? "" : part.value);
+      const start = cursor;
+      const end = cursor + value.length;
+      if (toChar <= start) break;
+      if (fromChar >= end) {
+        cursor = end;
+        continue;
+      }
+      const localFrom = Math.max(fromChar, start) - start;
+      const localTo = Math.min(toChar, end) - start;
+      const mapping = buildTextMapping([part]);
+      const segment = mapping.segments[0];
+      if (!segment) return null;
+      return {
+        from: part.start + segment.map[localFrom],
+        to: part.start + segment.map[localTo]
+      };
+    }
+    return null;
+  }
+
+  // 选区边界文本序号 -> #draft 偏移；caret 前完整公式段数用于区分公式前后。
+  function draftOffsetForCaret(doc, charIndex, mathRuns) {
+    let textCursor = 0;
+    let remainingMath = mathRuns;
+    for (const part of doc.parts) {
+      if (part.type === "text") {
+        const value = String(part.value == null ? "" : part.value);
+        const end = textCursor + value.length;
+        // 文本中间，或已经到文本尾且后面没有要跨过的公式：落在这里。
+        if (charIndex < end || (charIndex === end && remainingMath === 0)) {
+          const local = Math.max(0, Math.min(charIndex - textCursor, value.length));
+          const mapping = buildTextMapping([part]);
+          const segment = mapping.segments[0];
+          if (!segment) return null;
+          return part.start + segment.map[local];
+        }
+        textCursor = end;
+        continue;
+      }
+      if (remainingMath > 0) {
+        remainingMath -= 1;
+        continue;
+      }
+      if (charIndex === textCursor) return part.start;
+    }
+    return doc.source == null ? null : doc.source.length;
+  }
+
+  function canCreateEmptyAt(text, offset) {
+    const source = String(text == null ? "" : text);
+    if (!Number.isFinite(offset) || offset < 0 || offset > source.length) return false;
+    // 光标落在未闭合代码里：不创建。
+    if (insideLiteralCode(source.slice(0, offset))) return false;
+    // 紧贴 $ 会增加相邻定界符歧义；在公式内部也不插入。
+    if (source[offset - 1] === "$" || source[offset] === "$") return false;
+    if (parseMixed(source).some(function (part) {
+      return part.type === "math" && offset > part.start && offset < part.end;
+    })) return false;
+    return true;
+  }
+
+  function renderedCaretOffset(mf) {
+    const model = modelFor(mf);
+    const ranges = mf.selection && mf.selection.ranges;
+    const doc = state.docs.get(mf);
+    if (!model || !ranges || ranges.length !== 1 || !doc) return null;
+    const start = Number(ranges[0][0]);
+    const end = Number(ranges[0][1]);
+    if (!Number.isFinite(start) || start !== end) return null;
+    const plain = doc.parts.every(function (part) {
+      return part.type !== "math";
+    });
+    // 光标在公式内部（前后都是公式原子）不创建；公式前后则按 mathRuns 区分。
+    const last = Math.max(0, model.lastOffset || 0);
+    const atAtom = model.at(start);
+    const nextAtom = model.at(start + 1);
+    const atIsTextLike = mappingTextAtom(atAtom, plain) || isRootFirstAtom(atAtom);
+    const nextIsTextLike = mappingTextAtom(nextAtom, plain) || isRootFirstAtom(nextAtom);
+    if (!atIsTextLike && !nextIsTextLike && start < last) return null;
+    const chars = countTextAtoms(model, 0, start, plain);
+    const mathRuns = mathRunsBefore(model, start, plain);
+    const offset = draftOffsetForCaret(doc, chars, mathRuns);
+    return offset != null && canCreateEmptyAt(draft.value, offset) ? offset : null;
+  }
+
+  function selectionOverlapsMath(text, from, to) {
+    return parseMixed(text).some(function (part) {
+      return part.type === "math" && from < part.end && to > part.start;
+    });
+  }
+
+  function selectionOverlapsCode(text, from, to) {
+    let i = 0;
+    while (i < text.length) {
+      if (mayStartCode(text, i)) {
+        const info = codeSpanInfo(text, i);
+        if (info.end > i) {
+          if (from < info.end && to > i) return true;
+          i = info.end;
+          continue;
+        }
+      }
+      i += 1;
+    }
+    return false;
+  }
+
+  // 空白选区、已落在公式里/代码里的选区都不动；保证只给纯正文加一对 $$。
+  function canWrapRange(text, from, to) {
+    const source = String(text == null ? "" : text);
+    if (!Number.isFinite(from) || !Number.isFinite(to) || from < 0 || to > source.length || to <= from) return false;
+    if (!source.slice(from, to).trim()) return false;
+    // 选区自带 $ 时再加 $$ 会产生 $$$...$$$ 的歧义定界符；保留原文更安全。
+    if (source.slice(from, to).indexOf("$") >= 0) return false;
+    if (selectionOverlapsMath(source, from, to)) return false;
+    if (selectionOverlapsCode(source, from, to)) return false;
+    return true;
+  }
+
+  function applyDraftValue(next, start, end) {
+    state.sourceCursor = { start: start, end: end };
+    state.suppressExternalSync = true;
+    try {
+      withSync(function () {
+        draft.value = next;
+        try {
+          draft.setSelectionRange(start, end);
+        } catch (error) {
+          /* 忽略 */
+        }
+        draft.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      if (state.field) {
+        state.docs.set(state.field, parseDoc(next));
+        if (state.view === VIEW_RENDERED) {
+          setLatex(state.field, mixedToLatex(next, true));
+          setReadOnly(state.field, draft.readOnly || draft.disabled);
+          focusEditor(state.field);
+        } else {
+          try {
+            draft.focus();
+            draft.setSelectionRange(start, end);
+          } catch (error) {
+            /* 忽略 */
+          }
+        }
+        snapshotBaseline(state.field);
+      }
+    } finally {
+      state.suppressExternalSync = false;
+    }
+    updateHistoryButtons();
+    scheduleHeightSync();
+    return true;
+  }
+
+  function mathPartForSelection(source, from, to) {
+    const part = parseMixed(source).filter(function (item) {
+      return item.type === "math" && from < item.end && to > item.start;
+    })[0];
+    if (!part) return null;
+    if (from <= part.start && to >= part.end) return part;
+    if (from >= part.start && to <= part.end) return part;
+    return null;
+  }
+
+  function promoteAndApply(part) {
+    if (!part || (part.open !== "$" && part.open !== "\\(")) return false;
+    const source = draft.value;
+    const body = String(part.value == null ? "" : part.value);
+    const next = source.slice(0, part.start) + "$$" + body + "$$" + source.slice(part.end);
+    if (next.length > DRAFT_MAX_LENGTH) return false;
+    const start = part.start + 2;
+    return applyDraftValue(next, start, start + body.length);
+  }
+
+  // 用户正在自己输入显式数学定界符时（$…$、\(…\)、\[…\] 尚未闭合），
+  // x^ 后的数字不能被自动上标截走；保留逐字原文，等用户自己收尾。
+  function hasUnclosedExplicitMath(text) {
+    const source = String(text == null ? "" : text);
+    let open = null;
+    let i = 0;
+    while (i < source.length) {
+      const ch = source[i];
+      if (ch === "\\" && !isEscaped(source, i)) {
+        if (source.startsWith("\\(", i)) {
+          if (open === null) open = "\\(";
+          else if (open === "\\(") open = null;
+          i += 2;
+          continue;
+        }
+        if (source.startsWith("\\)", i)) {
+          if (open === "\\(") open = null;
+          i += 2;
+          continue;
+        }
+        if (source.startsWith("\\[", i)) {
+          if (open === null) open = "\\[";
+          else if (open === "\\[") open = null;
+          i += 2;
+          continue;
+        }
+        if (source.startsWith("\\]", i)) {
+          if (open === "\\[") open = null;
+          i += 2;
+          continue;
+        }
+        i += 2;
+        continue;
+      }
+      if (ch !== "$" || isEscaped(source, i)) {
+        i += 1;
+        continue;
+      }
+      if (source.startsWith("$$", i)) {
+        if (open === null) open = "$$";
+        else if (open === "$$") open = null;
+        i += 2;
+        continue;
+      }
+      if (open === "$") open = null;
+      else if (open === null) open = "$";
+      i += 1;
+    }
+    return open !== null;
+  }
+
   function typedPowerPrefix(model, position) {
     let prefix = "";
     for (let i = position; i > 0 && prefix.length < 32; i -= 1) {
       const atom = model.at(i);
-      if (atom?.mode !== "text" || typeof atom.value !== "string" || atom.value.length !== 1) break;
-      prefix = atom.value + prefix;
+      if (atom?.mode !== "text" || typeof atom.value !== "string") break;
+      prefix = decodeLiteralText(atom.value) + prefix;
     }
     const match = /(?:^|[^A-Za-z0-9_./\\])([A-Za-z]|\d+)\^(-?)$/.exec(prefix);
     if (!match || (prefix.length === 32 && match[0] === match[1] + "^" + match[2])) return null;
@@ -2219,6 +3446,9 @@
     const position = mf.position;
     const match = typedPowerPrefix(model, position);
     if (!match) return;
+    const beforeText = modelTextBefore(model, position, 2000);
+    // 代码围栏里的 x^2 保持字面；用户正在输入 $…$ / \(…\) / \[…\] 时也不抢。
+    if (insideLiteralCode(beforeText) || hasUnclosedExplicitMath(beforeText)) return;
     const [, base, sign] = match;
     const start = position - base.length - 1 - sign.length;
     // MathLive 的 input 可能还在队列里，先同步 ^ 前后的原文字面值。
@@ -2272,19 +3502,51 @@
     if (!mf || state.renderedBindingsBound) return;
     state.renderedBindingsBound = true;
     const handled = new WeakSet();
-    mf.addEventListener("beforeinput", function (event) {
-      insertTypedPower(mf, event);
-    });
+    observeHardBreaks(mf);
 
     // 在 document 捕获阶段处理：MathLive 的隐藏输入代理在 shadow DOM 里，
-    // 只在 math-field 上监听 paste / Enter 可能拿不到事件。
-    function isMainDraftTarget(target) {
+    // 只在 math-field 上监听 paste / Enter / beforeinput 可能拿不到事件。
+    function isMainDraftTarget(target, event) {
       if (!target) return false;
-      return target === mf || (typeof mf.contains === "function" && mf.contains(target));
+      if (target === mf || (typeof mf.contains === "function" && mf.contains(target))) return true;
+      try {
+        const root = typeof target.getRootNode === "function" ? target.getRootNode() : null;
+        if (root && root.host === mf) return true;
+      } catch (error) {
+        /* 继续用 composedPath */
+      }
+      if (event && typeof event.composedPath === "function") {
+        try {
+          return event.composedPath().indexOf(mf) >= 0;
+        } catch (error) {
+          return false;
+        }
+      }
+      return false;
     }
 
+    // 文本模式的普通按键一律走字面插入：MathLive 自己的文本路径会把 \ { } $
+    // 改写成 LaTeX 命令、把 $ 当成数学模式开关，还会误伤 "lbrace" 这种普通单词。
+    // 数学模式（分式/矩阵/上标槽位）保留 MathLive 的结构输入，不在这里拦。
+    document.addEventListener("beforeinput", function (event) {
+      // MathLive 会从 MATH-FIELD 再发一次 isTrusted=false 的 beforeinput；
+      // 只处理可信的真实键入，否则会把我们自己的插入再拦一次（浏览器实测字母被吞）。
+      if (!event.isTrusted) return;
+      if (state.view !== VIEW_RENDERED || !isMainDraftTarget(event.target, event)) return;
+      insertTypedPower(mf, event);
+      if (event.defaultPrevented || event.isComposing) return;
+      if (event.inputType !== "insertText") return;
+      if (editorMode(mf) !== "text") return;
+      const data = event.data;
+      if (!needsLiteralInput(data)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      ensureTextMode(mf);
+      insertLiteralText(mf, data);
+    }, true);
+
     document.addEventListener("paste", function (event) {
-      if (state.view !== VIEW_RENDERED || !isMainDraftTarget(event.target) || !event.clipboardData) return;
+      if (state.view !== VIEW_RENDERED || !isMainDraftTarget(event.target, event) || !event.clipboardData) return;
       if (handled.has(event)) return;
       handled.add(event);
       const text = event.clipboardData.getData("text/plain");
@@ -2294,21 +3556,101 @@
       insertMixedRaw(text, mf);
     }, true);
 
+    // 只接管可视主稿自己的 ClipboardEvent：复制/剪切写回草稿源码，不经过
+    // MathLive 隐藏输入框的默认空剪贴板，也不把内部 class/placeholder 带出去。
+    function blockClipboardEvent(event) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    }
+
+    function handleMainClipboard(event, cut) {
+      if (state.view !== VIEW_RENDERED || !isMainDraftTarget(event.target, event)) return;
+      if (event.isComposing || state.switching) return;
+      const ranges = mf.selection && mf.selection.ranges;
+      // 折叠/无选区：原生 MathLive 默认会把剪贴板清空。这里只阻止默认动作，
+      // 保留用户剪贴板现有内容；不读取、不写入、不删除选区。
+      if (!ranges || ranges.length !== 1 || ranges[0][0] === ranges[0][1]) {
+        blockClipboardEvent(event);
+        return;
+      }
+      if (!event.clipboardData) {
+        // Chrome 的 copy/cut 是 composed，document capture 能拿到 clipboardData；
+        // 真拿不到时宁可不动作，也不能落到默认控件码/空剪贴板或默认删除。
+        blockClipboardEvent(event);
+        return;
+      }
+      // 先消费排队中的键入，保证复制内容是最新原文。
+      commitEditorValue(mf, draft);
+      const range = draftRangeForModelSelection(mf);
+      if (!range) {
+        blockClipboardEvent(event);
+        return;
+      }
+      const text = range.text != null
+        ? range.text
+        : draft.value.slice(range.from, range.to);
+      if (!text) {
+        blockClipboardEvent(event);
+        return;
+      }
+      try {
+        event.clipboardData.setData("text/plain", text);
+      } catch (error) {
+        blockClipboardEvent(event);
+        return;
+      }
+      blockClipboardEvent(event);
+      if (!cut) return;
+      // 剪切只在剪贴板写入成功后删除真实 MathLive 选区；只读/忙碌状态只复制。
+      if (draft.readOnly || draft.disabled || mf.readOnly) return;
+      let deleted = false;
+      try {
+        withSync(function () {
+          deleted = mf.executeCommand("deleteBackward") !== false;
+        });
+      } catch (error) {
+        deleted = false;
+      }
+      if (!deleted) return;
+      handleFieldChange(mf, draft);
+      scheduleHeightSync();
+    }
+
+    document.addEventListener("copy", function (event) {
+      handleMainClipboard(event, false);
+    }, true);
+    document.addEventListener("cut", function (event) {
+      handleMainClipboard(event, true);
+    }, true);
+
     document.addEventListener("keydown", function (event) {
-      if (state.view !== VIEW_RENDERED || !isMainDraftTarget(event.target) || event.isComposing) return;
+      if (state.view !== VIEW_RENDERED || !isMainDraftTarget(event.target, event) || event.isComposing) return;
       if (event.ctrlKey || event.metaKey || event.altKey) return;
-      if (event.key === "/" || event.key === " " || event.key === "Enter") {
+      if (event.key === "Enter") {
+        if (handled.has(event)) return;
+        handled.add(event);
+        // 空灰框的 MathLive mode 可能是 text，但选区仍在占位符公式结构里；
+        // 以实际 math atom/父结构判断，而不是只看 editorMode。
+        const mathSelection = selectionInsideMathRegion(mf);
+        if (mathSelection || editorMode(mf) !== "text") {
+          // 无论精确写回是否被只读/长度上限拦住，都不能落回 MathLive 默认的
+          // 公式内换行（会生成 \text{\n}）。
+          event.preventDefault();
+          event.stopPropagation();
+          insertMathLineBreak(mf);
+          return;
+        }
+        if (finishTypedPower(mf)) ensureTextMode(mf);
+        event.preventDefault();
+        event.stopPropagation();
+        insertMixedRaw("\n", mf);
+        return;
+      }
+      if (event.key === "/" || event.key === " ") {
         if (finishTypedPower(mf) && event.key !== "/") ensureTextMode(mf);
       } else if (/^(?:Arrow|Home|End|Tab)/.test(event.key)) {
         state.typedPower = null;
       }
-      if (event.key !== "Enter") return;
-      if (editorMode(mf) !== "text") return;
-      if (handled.has(event)) return;
-      handled.add(event);
-      event.preventDefault();
-      event.stopPropagation();
-      insertMixedRaw("\n", mf);
     }, true);
 
     // MathLive 在空白区域不会自动把焦点交给键盘 sink；点空白处时显式 focus()。
@@ -2657,6 +3999,7 @@
     const key = conversationId == null || conversationId === "" ? "" : String(conversationId);
     if (state.conversationId === key) return false;
     state.conversationId = key;
+    state.exactDraftGuard = null;
     // 切换装载期间 MathLive 可能发出异步 input：既不写回新对话的 #draft，也不记历史。
     state.switching = true;
     try {
@@ -2811,6 +4154,7 @@
     isRendered: function () {
       return state.view === VIEW_RENDERED;
     },
+    hasSelection: hasEditorSelection,
     setView: setView,
     // 兼容旧调用：formula → 渲染视图，text → 原文视图
     setMode: function (mode) {
@@ -2843,6 +4187,11 @@
     mixedToLatex: mixedToLatex,
     prepareFractionSlots: prepareFractionSlots,
     latexToMixed: latexToMixed,
+    escapeLiteralText: encodeLiteralText,
+    unescapeLiteralText: decodeLiteralText,
+    encodeLiteralText: encodeLiteralText,
+    decodeLiteralText: decodeLiteralText,
+    hardBreak: HARD_BREAK,
     // 输入区高度：纯计算函数 + 手动重算，便于自测与调试。
     editorCap: editorHeightCap,
     syncHeight: syncHeightNow,
@@ -2856,14 +4205,33 @@
     parseDraft: parseMixed,
     parseFormula: parseLatexParts,
     parseTextModeFormula: parseTextModeLatex,
-    reconcileDraft: function (text, latex, textMode) {
-      return reconcileDoc(parseDoc(text), textMode ? parseTextModeLatex(latex) : parseLatexParts(latex));
-    }
+    reconcileDraft: function (text, latex, textMode, baseline) {
+      return reconcileDoc(parseDoc(text), textMode ? parseTextModeLatex(latex) : parseLatexParts(latex), baseline);
+    },
+    insideLiteralCode: insideLiteralCode,
+    modelTextBefore: modelTextBefore,
+    hasUnclosedExplicitMath: hasUnclosedExplicitMath,
+    countTextAtoms: countTextAtoms,
+    mathRunsBefore: mathRunsBefore,
+    selectedAtomText: selectedAtomText,
+    draftOffsetForCaret: draftOffsetForCaret
   };
 
   // 正常提交入口：app.js 的 submitOriginalIntake / 补充表单直接读 textarea.value。
   // 在按钮 click 与表单 submit 的捕获阶段先 flush，避免公式模式下最后一次输入尚未写回。
   function bindSubmitSync() {
+    const submit = document.getElementById("organize-submit");
+    if (submit) {
+      document.addEventListener("keydown", function (event) {
+        if (event.key !== "Enter" || !event.ctrlKey || event.shiftKey || event.altKey || event.metaKey) return;
+        if (event.defaultPrevented || event.isComposing || history.composing || !isMainDraftFocus()) return;
+        if (!isShown(sourcePanel) || document.querySelector("dialog[open], .fmx-backdrop:not([hidden])")) return;
+        event.preventDefault();
+        event.stopPropagation();
+        // 走发送按钮的现有链路，沿用草稿同步和按钮禁用条件。
+        if (!event.repeat) submit.click();
+      }, true);
+    }
     document.addEventListener("click", function (event) {
       const target = event.target;
       if (!(target instanceof Element) || !target.closest) return;

@@ -1040,6 +1040,10 @@ SCHEMAS = {
             "message": dict(TEXT, minLength=1, maxLength=80000),
             "display_text": dict(TEXT, minLength=1, maxLength=80000,
                                  description="可选：仅 organize，本轮在对话历史中展示给用户的文字；省略时用 message。用于把给模型的整理指令与用户可见原稿分开。"),
+            "preserve_whitespace": dict(BOOL, default=False,
+                                        description=("可选：仅 organize 且 unified=true。主稿统一入口置 true 时，"
+                                                     "message/display_text 的首行缩进与末尾换行原样保留（模型输入、显示与历史一致）；"
+                                                     "其它入口与旧调用不传，仍按 strip() 处理。")),
             "instruction": dict(TEXT, minLength=1, maxLength=80000,
                                 description=("可选：仅 organize 且 unified=true。用户本轮自己输入的指令，只用于动作分派；"
                                              "OCR 转写、原稿拼接等资料不要放在这里。省略时用 message。")),

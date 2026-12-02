@@ -251,11 +251,6 @@ body.home-shell .view:not(.home-view) {
   display: none !important;
 }
 
-.home-view > #notice,
-.home-view > #config-banner {
-  margin: 10px 16px 0;
-}
-
 /* ---------- 三栏骨架 ---------- */
 
 .home-panels {
@@ -578,9 +573,41 @@ body.home-shell .view:not(.home-view) {
   flex: 1 1 auto;
   min-width: 0;
   min-height: 0;
+  position: relative;
   display: flex;
   flex-direction: column;
   background: linear-gradient(180deg, #f8f8fd 0%, var(--home-canvas) 46%);
+}
+
+/* 首页提示气泡：脱离文档流，水平居中悬浮在“新对话”标题下方、大标题上方。
+   #notice 由 app.js 在主页视图（organize）时挂到 .home-conversation 下，其余视图仍放回
+   .page-content 走原来的黄色通栏；气泡不占布局高度，出现/消失不再推挤侧栏与输入区。 */
+.home-conversation > #notice {
+  position: absolute;
+  top: 56px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 5;
+  margin: 0;
+  padding: 7px 16px;
+  border: 1px solid #c5dcf0;
+  border-radius: 999px;
+  background: #eaf3fb;
+  color: #33587a;
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: nowrap;
+  max-width: min(78%, 620px);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: none;
+  box-shadow: 0 8px 24px #2c4a6b1a;
+}
+
+.home-conversation > #notice.error {
+  border-color: #f0cfce;
+  background: #fff5f5;
+  color: #9b5d60;
 }
 
 .home-conversation-head {
@@ -920,6 +947,53 @@ body.home-shell .view:not(.home-view) {
 .home-compose-tools .text-button {
   font-size: 10.5px;
   white-space: nowrap;
+}
+
+/* 渲染 / 纯文本：居中的两个气泡按钮，只切视图，不改草稿。 */
+.draft-mode-switch {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  width: fit-content;
+  max-width: 100%;
+  margin: 7px auto 2px;
+}
+
+.draft-mode-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 28px;
+  padding: 5px 15px;
+  border: 1px solid #e7e2f3;
+  border-radius: 999px;
+  background: #f7f5fc;
+  color: #7b7590;
+  font: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.draft-mode-button:hover:not(:disabled) {
+  background: #efebfa;
+  color: #5e5580;
+}
+
+.draft-mode-button.is-active {
+  border-color: #6558c9;
+  background: #6558c9;
+  color: #fff;
+}
+
+.draft-mode-button:disabled {
+  opacity: 0.46;
+  cursor: not-allowed;
 }
 
 #draft {
@@ -1475,12 +1549,6 @@ body.home-shell .view:not(.home-view) {
     padding: 4px;
   }
 
-  .home-compose-tools #draft-view-toggle {
-    max-width: none;
-    overflow: visible;
-    text-overflow: clip;
-  }
-
   #draft {
     min-height: 40px;
     font-size: 14px;
@@ -1606,7 +1674,7 @@ body.home-shell .view:not(.home-view) {
   }
 
   /* 320px：两个模型控件按行放置并约束在容器内，避免 select 的内容宽度把
-     .home-models 撑出横向 17px 的溢出；原文切换（#draft-view-toggle）保持可见。 */
+     .home-models 撑出横向 17px 的溢出；模式气泡保持可见。 */
   .home-models {
     gap: 4px;
     flex-direction: column;
@@ -1788,31 +1856,85 @@ body.home-shell .view:not(.home-view) {
   font-weight: 600;
 }
 
-.conversation-item .conversation-move {
+/* 对话条目右上角「⋯」菜单：移入 / 解除归属 / 删除。 */
+.conversation-menu {
   flex: none;
-  width: 14px;
-  max-width: 14px;
-  min-width: 0;
-  height: 20px;
-  /* 只显示一个“移动”点，展开后才出现集合列表，避免每行太挤。 */
-  opacity: 0.55;
-  border: 1px solid #eae6f6;
-  border-radius: 6px;
-  background: #fbfaff;
-  color: transparent;
-  font-size: 10px;
-  text-indent: -999px;
-  overflow: hidden;
-  transition: width 0.12s ease, opacity 0.12s ease;
+  position: relative;
+  align-self: center;
 }
 
-.conversation-item:hover .conversation-move,
-.conversation-item .conversation-move:focus {
-  width: 96px;
-  max-width: 96px;
+.conversation-menu-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: #8d869e;
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+  opacity: 0.55;
+}
+
+.conversation-item:hover .conversation-menu-toggle,
+.conversation-menu-toggle[aria-expanded="true"] {
   opacity: 1;
+  background: #f1eefb;
+  color: #5d51a8;
+}
+
+.conversation-menu-popover {
+  position: absolute;
+  top: 100%;
+  right: 0;
+  z-index: 30;
+  min-width: 150px;
+  margin-top: 2px;
+  padding: 4px;
+  border: 1px solid #e6e2f3;
+  border-radius: 9px;
+  background: #fff;
+  box-shadow: 0 10px 28px #2c2e5924;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.conversation-menu-popover[hidden] {
+  display: none;
+}
+
+.conversation-menu-item {
+  display: block;
+  width: 100%;
+  padding: 7px 9px;
+  border: 0;
+  border-radius: 7px;
+  background: none;
   color: #615b78;
-  text-indent: 0;
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.conversation-menu-item:hover {
+  background: #f5f4fc;
+  color: #4b3ba0;
+}
+
+.conversation-menu-item.conversation-menu-delete {
+  color: #a13b36;
+}
+
+.conversation-menu-item.conversation-menu-delete:hover {
+  background: #fbeceb;
+  color: #a13b36;
 }
 
 .home-file-head {
@@ -1935,4 +2057,187 @@ body.home-shell .view:not(.home-view) {
 
 .home-batch-actions .home-batch-button {
   font-size: 11px;
+}
+
+/* ---------- 集合：侧栏可展开文件夹 + 独立集合页 ---------- */
+
+.home-collection-folder {
+  display: flex;
+  flex-direction: column;
+}
+
+.home-collection-folder .home-collection-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 5px 6px;
+  border-radius: 8px;
+  background: #fbfbfe;
+}
+
+.home-collection-toggle {
+  flex: none;
+  width: 20px;
+  height: 20px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: #8d869e;
+  font-size: 11px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.home-collection-toggle:hover {
+  background: #efebfa;
+  color: #5d51a8;
+}
+
+.home-collection-caret {
+  line-height: 1;
+}
+
+.home-collection-name-link {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 2px 4px;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: #615b78;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  text-align: left;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.home-collection-name-link:hover {
+  background: #f1eefb;
+  color: #4b3ba0;
+}
+
+.home-collection-count {
+  flex: none;
+  color: #a19bad;
+  font-size: 10px;
+  padding-right: 4px;
+}
+
+.home-collection-children {
+  list-style: none;
+  margin: 2px 0 4px 20px;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.home-collection-children .conversation-item {
+  flex: 1 1 auto;
+  max-width: none;
+  border-left-width: 1px;
+}
+
+/* 集合页：主页对话区里的一种模式；侧栏保持可用，历史侧栏按钮只切侧栏、不离开集合页。 */
+.home-collection-view {
+  display: none;
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.home-panels[data-home-collection="open"] .home-chat-body {
+  display: none;
+}
+
+.home-panels[data-home-collection="open"] .home-collection-view {
+  display: block;
+}
+
+.collection-page {
+  max-width: 1040px;
+  margin: 0 auto;
+  padding: 14px clamp(14px, 3vw, 32px) 40px;
+}
+
+.collection-page-head {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 6px 4px 16px;
+  border-bottom: 1px solid #eceaf4;
+}
+
+.collection-page-title {
+  flex: 1;
+  min-width: 0;
+}
+
+.collection-page-title h1 {
+  margin: 0;
+  font-size: 22px;
+  color: #2f2a44;
+}
+
+.collection-page-title .helper {
+  margin: 2px 0 0;
+  color: #8b849e;
+  font-size: 11px;
+}
+
+.collection-page-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 20px;
+  padding-top: 16px;
+}
+
+.collection-page-section h2 {
+  margin: 0 0 8px;
+  font-size: 12px;
+  color: #7a7690;
+  letter-spacing: 0.5px;
+}
+
+.collection-page-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: none;
+  overflow-y: visible;
+}
+
+.collection-page-list .conversation-item {
+  flex: 1 1 auto;
+  max-width: none;
+  border-left-width: 1px;
+}
+
+.collection-material-group {
+  margin: 0 0 12px;
+}
+
+.collection-material-group h3 {
+  margin: 0 0 6px;
+  font-size: 12px;
+  color: #4a4462;
+  font-weight: 600;
+}
+
+@media (max-width: 820px) {
+  .collection-page-body {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }

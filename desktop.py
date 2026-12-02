@@ -75,15 +75,28 @@ def render_pdf(arguments):
 
 
 def setup_logging(folder):
-    handler = RotatingFileHandler(folder / "desktop.log", maxBytes=1024*1024,
-                                  backupCount=2, encoding="utf-8")
+    if sys.stdout is None:
+        try:
+            sys.stdout = (folder / "console.log").open("a", encoding="utf-8")
+        except OSError:
+            # A windowed executable has no console. Keep stdout usable even
+            # when a diagnostic file is locked or read-only.
+            sys.stdout = open(os.devnull, "w", encoding="utf-8")
+    if sys.stderr is None:
+        sys.stderr = sys.stdout
+
+    log_error = None
+    try:
+        handler = RotatingFileHandler(folder / "desktop.log", maxBytes=1024*1024,
+                                      backupCount=2, encoding="utf-8")
+    except OSError as exc:
+        log_error = exc
+        handler = logging.StreamHandler(sys.stderr)
     logging.basicConfig(level=logging.INFO, handlers=[handler],
                         format="%(asctime)s %(levelname)s %(message)s", force=True)
     logging.getLogger("werkzeug").setLevel(logging.WARNING)
-    if sys.stdout is None:
-        sys.stdout = (folder / "console.log").open("a", encoding="utf-8")
-    if sys.stderr is None:
-        sys.stderr = sys.stdout
+    if log_error is not None:
+        logging.warning("Could not open desktop log: %s", log_error)
 
 
 def run_window(base, folder, stop, test_mode=False):

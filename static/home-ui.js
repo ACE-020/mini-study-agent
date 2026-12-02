@@ -43,6 +43,12 @@
     chatTitle: $("#home-chat-title"),
     chatMeta: $("#home-chat-meta"),
     batches: $("#home-chat-batches"),
+    collectionBack: $("#collection-back"),
+    collectionPageTitle: $("#collection-page-title"),
+    collectionPageMeta: $("#collection-page-meta"),
+    collectionPageNewChat: $("#collection-page-new-chat"),
+    collectionPageConversations: $("#collection-page-conversations"),
+    collectionPageMaterials: $("#collection-page-materials"),
   };
 
   let panels = null;
@@ -55,10 +61,10 @@
   let listObserver = null;
   let hintObserver = null;
   let collectionsSignature = "";
+  let materialsLoadSeq = 0;
 
   const batches = new Map(); // conversationId -> {status, jobId, job, error, attachmentIds, conversationId}
   const batchTimers = new Map();
-  let pendingCollection = "";
 
   // ------------------------------------------------------------------ 基础工具
   function currentConversationId() {
@@ -78,6 +84,23 @@
 
   function collections() {
     return (typeof conversationStore !== "undefined" && conversationStore && conversationStore.collections) || [];
+  }
+
+  function collapsedCollectionSet() {
+    return (typeof conversationStore !== "undefined" && conversationStore)
+      ? (conversationStore.collapsedCollections || (conversationStore.collapsedCollections = new Set()))
+      : new Set();
+  }
+
+  function toggleCollection(id) {
+    const set = collapsedCollectionSet();
+    if (set.has(id)) set.delete(id);
+    else set.add(id);
+    renderCollections();
+  }
+
+  function collectionPageActive() {
+    return Boolean(nodes.root && nodes.root.dataset.homeCollection === "open");
   }
 
   function make(tag, className, text) {
@@ -215,25 +238,65 @@
   function renderCollections() {
     if (!nodes.collectionsList) return;
     const entries = collections();
-    const signature = JSON.stringify([entries.map((item) => [item.id, item.name, item.conversation_count]),
-      currentConversationId()]);
+    const signature = JSON.stringify([
+      entries.map((item) => [item.id, item.name, item.conversation_count]),
+      currentConversationId(),
+      Array.from(collapsedCollectionSet()),
+    ]);
     if (signature === collectionsSignature) {
       syncCollectionSelect();
       return;
     }
     collectionsSignature = signature;
-    // 集合按手绘图只保留一份：可折叠文件夹与子聊天都在 #conversation-list 里，
-    // 这里不再重复列出同一个集合，只保留数量、空状态与“新建集合”控件。
+    // 集合独立于历史：即使没有历史对话，也把每个集合渲染成可展开文件夹。
     nodes.collectionsList.replaceChildren();
     if (nodes.collectionsCount) {
       nodes.collectionsCount.textContent = String(entries.length);
       nodes.collectionsCount.hidden = entries.length === 0;
     }
+    nodes.collectionsList.hidden = false;
     if (!entries.length) {
       nodes.collectionsList.append(make("p", "home-panel-empty", "还没有集合"));
+      syncCollectionSelect();
+      return;
     }
-    nodes.collectionsList.hidden = entries.length > 0;
+    const items = (typeof conversationStore !== "undefined" && conversationStore)
+      ? (conversationStore.list || []).filter((item) => !item.draft && !item.empty)
+      : [];
+    for (const collection of entries) {
+      nodes.collectionsList.append(makeCollectionFolder(collection, items));
+    }
     syncCollectionSelect();
+  }
+
+  function makeCollectionFolder(collection, items) {
+    const folder = make("div", "home-collection-folder");
+    folder.dataset.collectionId = collection.id;
+    const expanded = !collapsedCollectionSet().has(collection.id);
+    const row = make("div", "home-collection-row");
+    const toggle = make("button", "home-collection-toggle");
+    toggle.type = "button";
+    toggle.setAttribute("aria-expanded", String(expanded));
+    toggle.setAttribute("aria-label", `${expanded ? "收起" : "展开"}集合「${collection.name || "未命名集合"}」`);
+    toggle.append(make("span", "home-collection-caret", expanded ? "▾" : "▸"));
+    toggle.addEventListener("click", () => toggleCollection(collection.id));
+    const name = make("button", "home-collection-name-link", String(collection.name || "未命名集合"));
+    name.type = "button";
+    name.title = `查看集合「${collection.name || "未命名集合"}」`;
+    name.addEventListener("click", () => { void openCollectionPage(collection.id); });
+    row.append(toggle, name, make("span", "home-collection-count", String(collection.conversation_count ?? 0)));
+    folder.append(row);
+    if (expanded) {
+      const children = make("ul", "home-collection-children");
+      const own = items.filter((item) => item.collection_id === collection.id);
+      if (!own.length) {
+        children.append(make("li", "conversation-empty", "暂无对话"));
+      } else if (typeof conversationItemNode === "function") {
+        for (const summary of own) children.append(conversationItemNode(summary));
+      }
+      folder.append(children);
+    }
+    return folder;
   }
 
   function syncCollectionSelect() {
@@ -252,7 +315,7 @@
       select.append(option);
     }
     select.disabled = false;
-    const wanted = summary ? summary.collection_id || "" : pendingCollection || previous;
+    const wanted = summary ? summary.collection_id || "" : "";
     select.value = [...select.options].some((option) => option.value === wanted) ? wanted : "";
   }
 
@@ -271,25 +334,114 @@
         body: JSON.stringify({ name: trimmed }),
       });
       if (typeof refreshConversations === "function") await refreshConversations();
-      notify(`已创建集合「${trimmed}」。`, false, "organize");
+      transientNotice(`已创建集合「${trimmed}」。`);
     } catch (error) {
       notify(error.message, true, "organize");
     }
   }
 
-  function syncCollectionAssignment() {
-    const id = currentConversationId();
-    if (!id || !pendingCollection) return;
-    const summary = activeSummary();
-    if (!summary || summary.collection_id) {
-      pendingCollection = "";
-      return;
+  // ------------------------------------------------------------------ 集合页
+  async function openCollectionPage(collectionId) {
+    if (!collectionId) return;
+    const collection = collections().find((item) => item.id === collectionId);
+    if (!collection) return;
+    if (typeof conversationStore !== "undefined" && conversationStore) {
+      conversationStore.collectionPageId = collectionId;
     }
-    const wanted = pendingCollection;
-    pendingCollection = "";
-    if (typeof moveConversationToCollection === "function") {
-      void moveConversationToCollection(id, wanted);
+    // 集合页是主页对话区里的一种模式：侧栏保持可用，历史侧栏按钮只切侧栏、不离开集合页。
+    if (nodes.root) nodes.root.dataset.homeCollection = "open";
+    if (nodes.chatTitle) nodes.chatTitle.textContent = collection.name || "未命名集合";
+    if (nodes.chatMeta) nodes.chatMeta.textContent = "集合";
+    renderCollectionPage();
+  }
+
+  function closeCollectionPage() {
+    if (typeof conversationStore !== "undefined" && conversationStore) {
+      conversationStore.collectionPageId = null;
     }
+    if (nodes.root) delete nodes.root.dataset.homeCollection;
+    updateChatHeader();
+  }
+
+  function renderCollectionPage() {
+    if (!nodes.collectionPageConversations) return;
+    const collectionId = (typeof conversationStore !== "undefined" && conversationStore)
+      ? conversationStore.collectionPageId
+      : null;
+    if (!collectionId) return;
+    const collection = collections().find((item) => item.id === collectionId);
+    if (!collection) return;
+    if (nodes.collectionPageTitle) nodes.collectionPageTitle.textContent = collection.name || "未命名集合";
+    const conversations = (typeof conversationStore !== "undefined" && conversationStore)
+      ? (conversationStore.list || []).filter((item) => !item.draft && !item.empty && item.collection_id === collectionId)
+      : [];
+    if (nodes.collectionPageMeta) {
+      nodes.collectionPageMeta.textContent = conversations.length ? `本集合有 ${conversations.length} 个对话` : "还没有对话";
+    }
+    nodes.collectionPageConversations.replaceChildren();
+    if (!conversations.length) {
+      nodes.collectionPageConversations.append(make("p", "home-panel-empty", "这个集合还没有对话"));
+    } else {
+      const ul = make("ul", "collection-page-list");
+      if (typeof conversationItemNode === "function") {
+        for (const summary of conversations) ul.append(conversationItemNode(summary));
+      }
+      nodes.collectionPageConversations.append(ul);
+    }
+    if (nodes.collectionPageMaterials) {
+      nodes.collectionPageMaterials.replaceChildren();
+      if (collectionPageActive()) void loadCollectionMaterials(conversations, collectionId);
+    }
+  }
+
+  async function loadCollectionMaterials(conversations, collectionId) {
+    if (!nodes.collectionPageMaterials) return;
+    const box = nodes.collectionPageMaterials;
+    const seq = ++materialsLoadSeq;
+    box.replaceChildren();
+    let shown = false;
+    for (const summary of conversations) {
+      if (seq !== materialsLoadSeq) return;
+      if ((typeof conversationStore !== "undefined" && conversationStore) && conversationStore.collectionPageId !== collectionId) return;
+      let result;
+      try {
+        result = await api(`/api/conversations/${encodeURIComponent(summary.id)}/attachments`);
+      } catch (error) {
+        continue;
+      }
+      if (seq !== materialsLoadSeq) return;
+      if ((typeof conversationStore !== "undefined" && conversationStore) && conversationStore.collectionPageId !== collectionId) return;
+      const available = (result.attachments || []).filter((item) => item.available && !item.placeholder);
+      if (!available.length) continue;
+      shown = true;
+      const group = make("section", "collection-material-group");
+      group.append(make("h3", "", summary.title || "新对话"));
+      for (const item of available) group.append(renderCollectionFileCard(item));
+      box.append(group);
+    }
+    if (seq !== materialsLoadSeq) return;
+    if (!shown) box.append(make("p", "home-panel-empty", "这个集合还没有可查看的资料"));
+  }
+
+  function renderCollectionFileCard(item) {
+    const card = make("article", "home-file-card");
+    const head = make("div", "home-file-head");
+    head.append(
+      make("span", "home-file-kind", fileKindLabel(item)),
+      make("strong", "home-file-name", String(item.name || "未命名附件"))
+    );
+    card.append(head);
+    const meta = fileMeta(item);
+    if (meta) card.append(make("small", "home-file-meta", meta));
+    const url = safeUrl(item.preview_url || (item.kind === "image" ? item.thumbnail_url : ""));
+    if (url) {
+      const anchor = make("a", "text-button home-file-open", item.kind === "image" ? "查看大图" : "打开预览");
+      anchor.href = url;
+      anchor.target = "_blank";
+      anchor.rel = "noopener noreferrer";
+      card.append(anchor);
+    }
+    return card;
   }
 
   // ------------------------------------------------------------------ 资料批次
@@ -624,6 +776,7 @@
 
   // ------------------------------------------------------------------ 会话切换 / 标题
   function updateChatHeader() {
+    if (collectionPageActive()) return; // 集合页标题由 openCollectionPage 设置，不被会话切换覆盖。
     let title = "新对话";
     const active = activeSummary();
     if (active && active.title) title = active.title;
@@ -664,8 +817,8 @@
         void loadBatches(id);
       }
     }
-    syncCollectionAssignment();
     renderCollections();
+    renderCollectionPage();
     renderBatches();
     updateChatHeader();
     syncEmptyState();
@@ -839,6 +992,7 @@
     const newChat = $("#new-conversation");
     if (newChat) {
       newChat.addEventListener("click", () => {
+        closeCollectionPage();
         if (panels) panels.collapseFiles();
         closeLeftDrawer();
       }, true);
@@ -881,16 +1035,33 @@
     });
 
     if (nodes.newCollection) nodes.newCollection.addEventListener("click", () => void createCollection());
+    if (nodes.collectionBack) {
+      nodes.collectionBack.addEventListener("click", () => {
+        closeCollectionPage();
+      });
+    }
+    if (nodes.collectionPageNewChat) {
+      nodes.collectionPageNewChat.addEventListener("click", () => {
+        const collectionId = (typeof conversationStore !== "undefined" && conversationStore)
+          ? conversationStore.collectionPageId
+          : null;
+        if (!collectionId) return;
+        closeCollectionPage();
+        if (typeof newConversation === "function") void newConversation(collectionId);
+      });
+    }
     window.addEventListener("home-material-imported", (event) => onMaterialImported(event.detail));
     if (nodes.collectionSelect) {
       nodes.collectionSelect.addEventListener("change", () => {
         const id = currentConversationId();
         const value = nodes.collectionSelect.value;
-        if (!id) {
-          pendingCollection = value;
-          return;
+        if (!id) return;
+        if (typeof moveConversationToCollection === "function") {
+          void moveConversationToCollection(id, value).then((ok) => {
+            // 失败时按现有缓存恢复旧归属；切换对话后旧请求不得覆盖新对话的下拉。
+            if (!ok && currentConversationId() === id) syncCollectionSelect();
+          });
         }
-        if (typeof moveConversationToCollection === "function") void moveConversationToCollection(id, value);
       });
     }
 
@@ -941,6 +1112,7 @@
         return loadBatches(currentConversationId());
       },
       refreshConversation: syncConversation,
+      closeCollectionPage: closeCollectionPage,
       destroy: function () {
         if (emptyObserver) emptyObserver.disconnect();
         if (listObserver) listObserver.disconnect();
