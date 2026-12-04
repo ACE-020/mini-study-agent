@@ -29,6 +29,7 @@ import uuid
 from PIL import Image
 
 from demo import MISTAKE
+from llm import ModelError
 from tools import LocalTools
 from web import create_app
 
@@ -363,8 +364,8 @@ class UnifiedIntakeTests(UnifiedBackendTestCase):
         prepared = self.prepare(cid, (BytesIO(image_bytes()), "原稿.png")).get_json()
         attachment_id = prepared["attachments"][0]["id"]
 
-        # 1) 聊天里只要求入库：返回既有预览流程的入口，不请求模型、不写题库
-        chat = self.chat("把这页练习册入库", cid)
+        # 1) 明确要求先核对：返回预览流程，不请求模型、不写题库
+        chat = self.chat("先预览这页练习册", cid)
         self.assertEqual(chat.status_code, 200, chat.get_json())
         body = chat.get_json()
         self.assertEqual(body["route"], "materials_intake")
@@ -413,6 +414,53 @@ class UnifiedIntakeTests(UnifiedBackendTestCase):
         self.assertEqual(self.jobs(other), [])
         # 旧调用（不按对话过滤）仍能列出本会话全部批次
         self.assertEqual([item["id"] for item in self.jobs()], [job["id"]])
+
+    def test_chat_direct_import_writes_original_attachment_and_returns_receipt(self):
+        cid = self.create()
+        prepared = self.prepare(cid, (BytesIO(image_bytes()), "原稿.png")).get_json()
+        attachment_id = prepared["attachments"][0]["id"]
+        response = self.chat("整理入库", cid, image_ids=prepared["image_ids"],
+                             attachment_ids=[attachment_id]).get_json()
+        self.assertEqual(response["route"], "materials_intake")
+        self.assertIn("直接存入题库", response["answer"])
+        self.assertEqual(self.model.calls, [])
+        payload = response["intake"]["prepare"]["json"]
+        self.assertTrue(payload["direct_import"])
+
+        recognized = {"topic": "导数", "number": "1", "question": "求 f(x)=x^2 的导数。",
+                      "answer": "2x", "page_index": 1}
+        extracted = {"role": "assistant", "content": json.dumps({
+            "exercises": [recognized], "warnings": []}, ensure_ascii=False)}
+        for expected_added, reply in ((1, extracted), (0, extracted), (None, ModelError("模拟识别失败"))):
+            self.model.push(reply)
+            submitted = self.client.post("/api/materials/jobs", json=payload)
+            self.assertEqual(submitted.status_code, 202, submitted.get_json())
+            finished = self.wait_job(submitted.get_json()["job"]["id"])
+            if expected_added is None:
+                self.assertEqual(finished["status"], "failed", finished)
+                self.assertNotIn("receipt", finished)
+            else:
+                self.assertEqual(finished["status"], "imported", finished)
+                self.assertEqual(finished["receipt"]["added"], expected_added)
+                self.assertEqual(finished["receipt"]["duplicates"], 1 - expected_added)
+            listing = self.client.get("/api/exercises").get_json()
+            self.assertEqual(listing["total"], 1)
+            self.assertEqual(listing["exercises"][0]["question"], recognized["question"])
+            self.assertEqual(listing["exercises"][0]["source"], "原稿.png")
+
+    def test_existing_preview_can_be_imported_only_from_its_conversation(self):
+        cid = self.create()
+        other = self.create()
+        job = self.client.post("/api/materials/jobs", json={
+            "conversation_id": cid, "text": "1. 求极限。"}).get_json()["job"]
+        self.assertEqual(self.wait_job(job["id"])["status"], "ready")
+        endpoint = f"/api/materials/jobs/{job['id']}/import"
+        self.assertEqual(self.client.post(endpoint, json={
+            "conversation_id": other, "confirmed": True}).status_code, 404)
+        self.assertEqual(self.client.get("/api/exercises").get_json()["total"], 0)
+        saved = self.client.post(endpoint, json={"conversation_id": cid, "confirmed": True}).get_json()
+        self.assertEqual(saved["job"]["status"], "imported")
+        self.assertEqual(saved["job"]["receipt"]["added"], 1)
 
     def test_text_only_material_from_conversation_can_be_previewed_and_imported(self):
         cid = self.create()

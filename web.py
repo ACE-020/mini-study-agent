@@ -41,7 +41,7 @@ from math_text import normalize_math_markdown
 from runtime_paths import default_data_directory
 from local_ocr import LocalOcrRuntime, LocalImageReader
 from local_materials import LocalMaterialParser
-from unified_chat import run_turn
+from unified_chat import plan_turn, run_turn
 
 
 ROOT = Path(__file__).resolve().parent
@@ -229,15 +229,24 @@ def create_app(data_dir=None, client_factory=None, reader_factory=None, settings
             raise ModelError("当前图片模型不支持原图。请在模型设置中将图片模型改为 deepseek-flash，或配置其他支持图片的模型。")
         return MaterialParser(configured_client(ocr=True), [tag for item in tools.local.bank.read() for tag in item.get("tags",[])])
 
-    jobs = MaterialJobs(make_parser, make_visual_parser=make_visual_parser)
+    def save_material_import(job, exercises, source=None):
+        provenance = {
+            **job["metadata"], "source": job["source"], "submitted_at": job["created_at"],
+            "documents": [{key: value for key, value in doc.items() if key in ("source", "page", "page_index")}
+                          for doc in job["documents"]],
+        }
+        return tools.add_exercises(job["source"] if source is None else source, exercises, provenance)
+
+    jobs = MaterialJobs(make_parser, make_visual_parser=make_visual_parser, save_import=save_material_import)
     app.extensions["material_jobs"] = jobs
 
     def submit_material_job(owner, text, source, documents=None, metadata=None, source_files=None,
-                            conversation_id=None, attachment_ids=None):
+                            conversation_id=None, attachment_ids=None, direct_import=False):
         # Snapshot the choice so queued tasks/retries do not silently change provider.
         metadata = {**(metadata or {}), "ocr_backend": selected_backend()}
         return jobs.submit(owner, text, source, documents, metadata, source_files,
-                           conversation_id=conversation_id, attachment_ids=attachment_ids)
+                           conversation_id=conversation_id, attachment_ids=attachment_ids,
+                           direct_import=direct_import)
 
     def error(message, status=400, events=None, cancelled=False, context_retained=False):
         payload = {"ok": False, "error": message}
@@ -1497,12 +1506,8 @@ def create_app(data_dir=None, client_factory=None, reader_factory=None, settings
         title = (conversation or {}).get("title") or ""
         return (f"对话资料 · {title}" if title and title != "新对话" else "对话资料")[:180]
 
-    def unified_payload(conversation, result, image_ids):
-        """统一入口的附加字段：动作计划、路由与资料预览的稳定接入约定。
-
-        聊天结果始终只追加一条 assistant 消息（``one_user_message``）；资料入库返回的是
-        既有“预览 → 核对 → 确认”流程的入口和可直接复用的本对话附件 id，聊天不会写题库。
-        """
+    def unified_payload(conversation, result, image_ids, attachment_ids, page_range):
+        """返回资料任务参数，供聊天页复用附件与本轮选中的页码。"""
         payload = {"route": result.get("route") or "chat",
                    "unified": result.get("plan") or {},
                    "one_user_message": bool(result.get("one_user_message", True))}
@@ -1511,15 +1516,16 @@ def create_app(data_dir=None, client_factory=None, reader_factory=None, settings
             payload["intake"] = None
             return payload
         page_map = conversation.get("page_attachments") or {}
-        used = [page_map.get(identity) for identity in image_ids]
-        used = list(dict.fromkeys(item for item in used if item))
+        used = attachment_ids or list(dict.fromkeys(page_map[identity] for identity in image_ids
+                                                    if identity in page_map))
         payload["intake"] = {
             **intake,
             "conversation_id": conversation["id"],
             "prepare": {
                 "endpoint": "/api/materials/jobs", "method": "POST",
                 "json": {"conversation_id": conversation["id"], "attachment_ids": used,
-                         "source": "", "text": ""},
+                         "source": "", "text": "", "page_range": page_range,
+                         "direct_import": intake["auto_write"]},
                 "note": ("attachment_ids 填本对话已接受的附件 id（POST /api/intake/prepare 的 "
                          "attachments[*].id，或 GET /api/conversations/<id>/attachments）；"
                          "只有文字资料时省略 attachment_ids、只传 text；省略 source 时按附件名或对话生成。"),
@@ -1750,16 +1756,16 @@ def create_app(data_dir=None, client_factory=None, reader_factory=None, settings
         if payload.get("confirmed") is not True:
             return error("题目需要由你核对并确认后才能入库。")
         try:
-            provenance = None
+            source, exercises = payload.get("source"), payload.get("exercises")
             if payload.get("job_id"):
                 get_state()
                 job = jobs.get(session["sid"], payload["job_id"])
                 if job["status"] != "ready":
                     raise ValueError("请等待该批次整理完成后再入库。")
-                provenance = {**job["metadata"], "source": job["source"], "submitted_at": job["created_at"],
-                              "documents": [{k:v for k,v in doc.items() if k in ("source","page","page_index")}
-                                            for doc in job["documents"]]}
-            return jsonify(ok=True, data=tools.add_exercises(payload.get("source"), payload.get("exercises"), provenance))
+                if source is None:
+                    raise ValueError("请填写 1 到 180 字的资料名称。")
+                return jsonify(ok=True, data=save_material_import(job, exercises, source))
+            return jsonify(ok=True, data=tools.add_exercises(source, exercises))
         except KeyError:
             return error("原批次已过期，请重新核对来源后入库。", 409)
         except (ValueError, OSError) as exc:
@@ -1818,6 +1824,9 @@ def create_app(data_dir=None, client_factory=None, reader_factory=None, settings
                 return error("对话不存在或已删除，请刷新网页后重试。", 404)
         conversation_id = conversation["id"] if conversation is not None else None
         try:
+            direct_import = payload.get("direct_import", False)
+            if not isinstance(direct_import, bool) or (direct_import and (not conversation_id or files)):
+                return error("直接入库只接受当前对话的附件或文字。")
             attachment_ids = attachment_ids_from(payload)
             if files and attachment_ids:
                 return error("一次只能选择一种来源：上传新文件，或复用本对话已接受的附件。")
@@ -1847,11 +1856,15 @@ def create_app(data_dir=None, client_factory=None, reader_factory=None, settings
                         captured=capture_materials(streams,payload.get("page_range",""))
                     text=(captured["text"]+"\n"+payload.get("text","")).strip()
                     source=payload.get("source") or default_material_source(conversation,items)
-                    return jsonify(ok=True,job=submit_material_job(owner,text,source,captured["documents"],captured["metadata"],source_files,conversation_id,attachment_ids)),202
+                    return jsonify(ok=True, job=submit_material_job(
+                        owner, text, source, captured["documents"], captured["metadata"], source_files,
+                        conversation_id, attachment_ids, direct_import=direct_import)), 202
                 except Exception:
                     previews.materials.discard(keys,owner)
                     raise
             if payload.get("source_file_ids"):
+                if direct_import:
+                    return error("直接入库只接受当前对话的附件或文字。")
                 with previews.materials.open(payload["source_file_ids"],owner) as (streams,source_files):
                     captured=capture_materials(streams,payload.get("page_range",""))
                 text=(captured["text"]+"\n"+payload.get("text","")).strip()
@@ -1863,7 +1876,7 @@ def create_app(data_dir=None, client_factory=None, reader_factory=None, settings
             source = payload.get("source") or default_material_source(conversation)
             return jsonify(ok=True, job=submit_material_job(owner, payload.get("text"), source,
                                                            metadata=metadata, conversation_id=conversation_id,
-                                                           attachment_ids=[])), 202
+                                                           attachment_ids=[], direct_import=direct_import)), 202
         except AttachmentMissing as exc:
             return error(str(exc), 404)
         except ValueError as exc:
@@ -1909,10 +1922,16 @@ def create_app(data_dir=None, client_factory=None, reader_factory=None, settings
                 return jsonify(ok=True)
             if action == "retry":
                 return jsonify(ok=True,job=jobs.retry(session["sid"],identity)),202
+            if action == "import":
+                payload = request.get_json(silent=True) or {}
+                if not isinstance(payload, dict) or payload.get("confirmed") is not True:
+                    return error("请先确认将此预览入库。")
+                return jsonify(ok=True, job=jobs.import_preview(session["sid"], identity,
+                                                              payload.get("conversation_id")))
             return error("未知任务操作。", 404)
         except KeyError:
             return error("这项任务不存在或已过期。", 404)
-        except ValueError as exc:
+        except (ValueError, OSError) as exc:
             return error(str(exc), 409)
 
     @app.post("/api/materials/revise")
@@ -2152,6 +2171,13 @@ def create_app(data_dir=None, client_factory=None, reader_factory=None, settings
             return error("原始指令只用于统一发送。")
         if unified and view != "organize":
             return error("统一发送只用于主页讨论错题、笔记与资料的对话。")
+        material_page_range = payload.get("material_page_range", "")
+        if not isinstance(material_page_range, str) or len(material_page_range) > 500:
+            return error("资料页码范围格式有误。")
+        try:
+            material_attachments = attachment_ids_from(payload) if unified else []
+        except ValueError as exc:
+            return error(str(exc))
         # 主页原稿允许首行缩进/末尾换行原样进入本轮模型；旧的补充框、作答等入口
         # 不传这个标记，仍按原来的 strip() 语义处理，避免改变其它入口。
         preserve_whitespace = payload.get("preserve_whitespace", False)
@@ -2203,6 +2229,15 @@ def create_app(data_dir=None, client_factory=None, reader_factory=None, settings
             image_store = state["review_images"] if view == "review" else note_images
             if any(item not in image_store for item in image_ids):
                 return error("部分作答或原稿图片已过期，请重新添加图片；编辑框中的文字仍然保留。", 409)
+            intent_text = (instruction or user_text).strip()
+            task = "library" if view == "analysis" else "mixed" if view == "organize" else "notes" if view == "notes" else "review" if view == "review" else None
+            plan = plan_turn(intent_text, has_attachment=bool(image_ids or material_attachments),
+                             task=task) if unified else None
+            if plan and plan.material_intake and material_attachments:
+                try:
+                    conversation_attachments(conversation, material_attachments)
+                except (AttachmentMissing, ValueError) as exc:
+                    return error(str(exc), 409)
             try:
                 selection = tools.select(selection_refs) if selection_refs else []
             except ValueError as exc:
@@ -2226,7 +2261,8 @@ def create_app(data_dir=None, client_factory=None, reader_factory=None, settings
                 agents[view].client = make_client()
             agent = agents[view]
             attachment_text = None
-            outgoing_images = [image_store[item] for item in image_ids]
+            intake_only = bool(plan and plan.intake_only)
+            outgoing_images = [] if intake_only else [image_store[item] for item in image_ids]
             if view == "review" and image_ids:
                 if not agent.current_question:
                     return error("请先选一道题，再提交作答图片。", 409)
@@ -2243,7 +2279,7 @@ def create_app(data_dir=None, client_factory=None, reader_factory=None, settings
                 outgoing_images = []
                 token.report("作答图片已读取，正在检查这一步…", phase="teaching")
             retained_image_history = any(isinstance(item.get("content"),list) for item in agent.messages)
-            local_image_ids = [] if view == "review" else image_ids or (list(note_images) if use_local() and retained_image_history else [])
+            local_image_ids = [] if intake_only or view == "review" else image_ids or (list(note_images) if use_local() and retained_image_history else [])
             if use_local() and local_image_ids:
                 for stale in [key for key in note_transcriptions if key not in note_images]:
                     note_transcriptions.pop(stale, None)
@@ -2263,7 +2299,8 @@ def create_app(data_dir=None, client_factory=None, reader_factory=None, settings
                         if isinstance(old.get("content"),list):
                             old["content"] = "\n".join(part.get("text", "") for part in old["content"] if part.get("type") == "text")+"\n[原图已由本机识别，完整转写见本轮资料。]"
                 token.report("本机识别完成，正在整理与讲解…", phase="structuring")
-            has_image_context=bool(outgoing_images) or any(isinstance(item.get("content"),list) for item in agent.messages)
+            has_image_context = not intake_only and (
+                bool(outgoing_images) or any(isinstance(item.get("content"),list) for item in agent.messages))
             agent.client = make_visual_parser().client if has_image_context else make_client()
             agent.web_links = True
             if exercise_id:
@@ -2291,17 +2328,16 @@ def create_app(data_dir=None, client_factory=None, reader_factory=None, settings
                     conversation["draft"] = was_draft
                     return error("对话历史暂时无法写入磁盘，请检查磁盘空间后重试；输入内容仍然保留。", 500)
             agent.trace = lambda event, value: events.append({"event": event, "value": value})
-            task = "library" if view == "analysis" else "mixed" if view == "organize" else "notes" if view == "notes" else "review" if view == "review" else None
             unified_result = None
             # 主页原稿入口保留首行缩进/末尾换行；其它入口仍用 strip()。
             delivered_message = message if preserve_whitespace else message.strip()
             if unified:
                 # 分派只读用户本轮自己输入的指令；OCR 转写、原稿拼接等只作为资料送给模型。
-                unified_result = run_turn(agent, delivered_message, instruction=(instruction or user_text).strip(),
+                unified_result = run_turn(agent, delivered_message, instruction=intent_text,
                                           cancel_token=token, scope=scope, intent=intent, topic=topic,
                                           exercise_id=exercise_id, new_problem=new_problem, task=task,
                                           images=outgoing_images, selection=selection,
-                                          attachment_text=attachment_text, image_ids=image_ids)
+                                          attachment_text=attachment_text, plan=plan)
                 answer = unified_result["answer"]
             else:
                 answer = agent.run(delivered_message, cancel_token=token, scope=scope, intent=intent, topic=topic, exercise_id=exercise_id,
@@ -2322,7 +2358,8 @@ def create_app(data_dir=None, client_factory=None, reader_factory=None, settings
             if conversation is not None:
                 response["conversation_id"] = conversation["id"]
             if unified_result is not None:
-                response.update(unified_payload(conversation, unified_result, image_ids))
+                response.update(unified_payload(conversation, unified_result, image_ids,
+                                                material_attachments, material_page_range))
             if not stored:
                 response["warning"] = "回答已生成，但历史记录未能写入磁盘。"
             if view == "review":

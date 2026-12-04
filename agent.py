@@ -457,7 +457,7 @@ class StudyAgent:
             # 附件用途不明：只问一次，保留原图/原文；不识别、不猜测、不保存。
             return self._finish(messages, ATTACHMENT_PURPOSE_QUESTION, cancel_token)
         if plan.intake_only:
-            # 资料入库交给既有预览/核对/确认流程，聊天里不写题库、也不替模型声称已入库。
+            # 资料任务由网页接手，聊天先记录本轮请求。
             return self._finish(messages, intake_reply(plan), cancel_token)
         practice = not generate and wants_practice and not deferred_practice
         if task == "library" or (new_problem and intent != "practice") or (is_note_request(intent_text) and intent != "practice"):

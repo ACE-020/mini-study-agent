@@ -82,6 +82,11 @@ class PlanTests(unittest.TestCase):
         self.assertTrue(self.plan("添加学习资料").material_intake)
         self.assertFalse(self.plan("整理这份资料里的知识点").material_intake)
         self.assertFalse(self.plan("整理这道错题，再出两道类似题").material_intake)
+        self.assertTrue(self.plan("整理入库", attachment=True).direct_import)
+        self.assertTrue(self.plan("帮我把这个 PDF 整理入库", attachment=True).direct_import)
+        self.assertTrue(self.plan("不用核对，直接入库").direct_import)
+        self.assertFalse(self.plan("先预览资料，核对无误后再入库").direct_import)
+        self.assertFalse(self.plan("这份资料暂不入库").direct_import)
 
     def test_unknown_attachment_asks_once_only_when_attached(self):
         self.assertEqual(self.plan("看下这个", attachment=True).attachment_purpose, "unknown")
@@ -175,7 +180,7 @@ class AgentTests(unittest.TestCase):
         from unified_chat import run_turn
         client = RecordingClient([])
         agent = self.agent(client)
-        result = run_turn(agent, "把这页练习册入库", attachment_text="1. 计算行列式。")
+        result = run_turn(agent, "先预览这页练习册", attachment_text="1. 计算行列式。")
         self.assertEqual(result["route"], "materials_intake")
         self.assertTrue(result["one_user_message"])
         self.assertEqual(len([result["assistant"]]), 1)

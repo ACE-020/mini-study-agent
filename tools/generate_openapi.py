@@ -478,11 +478,12 @@ PATHS = {
                     responses={**ok("任务列表", "MaterialJobList"), **err(400, "参数非法"), **err(404, "对话不存在或已删除")}),
         "post": dict(
             summary="提交后台整理任务（推荐）", tags=["资料整理"],
-            description=("提交后立即返回 202 与任务 id，后台线程去识别/拆题；用户核对预览后才入库。"
+            description=("提交后立即返回 202 与任务 id，后台线程识别并拆题。"
                          "表单一式（带 files）、JSON 的 source_file_ids 与 text 三种来源都支持。"
                          "主页可直接复用这条对话已接受的原文件：传 conversation_id + attachment_ids，"
                          "不必让用户重新选择/上传；附件归属按该对话校验，混用其他对话的附件返回 404。"
-                         "确认入库仍走 POST /api/exercises（confirmed=true），本接口从不写题库。"),
+                         "默认返回待核对预览，确认后调用 POST /api/exercises。"
+                         "聊天里的明确入库请求可传 direct_import=true，题库写入成功后任务状态为 imported，并返回回执。"),
             requestBody=dict(content={
                 "multipart/form-data": {"schema": {"type": "object", "properties": {
                     "files": {"type": "array", "items": FORM_FILE},
@@ -501,10 +502,11 @@ PATHS = {
                     responses={**ok("任务详情", "MaterialJobDetail"), **err(404, "任务不存在或已过期")}),
     },
     "/api/materials/jobs/<identity>/<action>": {
-        "post": dict(summary="任务操作：停止 / 移除 / 重试", tags=["资料整理"],
-                     description="action=cancel 只停止（预览保留）；remove 从列表移除；retry 只重做失败的页（已成功部分复用缓存）。",
+        "post": dict(summary="任务操作：停止 / 移除 / 重试 / 入库", tags=["资料整理"],
+                     description=("cancel 停止；remove 移除；retry 重做失败部分。"
+                                  "import 将本对话的完整预览直接入库，需要 JSON 正文含 conversation_id 和 confirmed=true。"),
                      parameters=[param("identity", "path", "任务 id", TEXT),
-                                 param("action", "path", "操作", {"type": "string", "enum": ["cancel", "remove", "retry"]})],
+                                 param("action", "path", "操作", {"type": "string", "enum": ["cancel", "remove", "retry", "import"]})],
                      responses={**ok("最新任务状态", "MaterialJob"), **err(404, "任务不存在"), **err(409, "当前状态不允许该操作")}),
     },
     "/api/materials/jobs/<identity>/pages/<int:index>": {
@@ -711,7 +713,10 @@ SCHEMAS = {
         "properties": {
             "id": {"type": "string"},
             "source": {"type": "string"},
-            "status": {"type": "string", "enum": ["queued", "running", "ready", "failed", "cancelled"]},
+            "status": {"type": "string", "enum": ["queued", "running", "ready", "imported", "failed", "cancelled"]},
+            "direct_import": BOOL,
+            "receipt": {"type": "object", "properties": {
+                key: {"type": "integer"} for key in ("added", "duplicates", "total")}},
             "created_at": {"type": "number", "description": "Unix 时间戳"},
             "updated_at": {"type": "number"},
             "progress": {"type": "object"},
@@ -1047,6 +1052,9 @@ SCHEMAS = {
             "instruction": dict(TEXT, minLength=1, maxLength=80000,
                                 description=("可选：仅 organize 且 unified=true。用户本轮自己输入的指令，只用于动作分派；"
                                              "OCR 转写、原稿拼接等资料不要放在这里。省略时用 message。")),
+            "attachment_ids": {"type": "array", "items": TEXT, "maxItems": 20,
+                               "description": "统一发送时，本轮用于整理资料的原文件 id。"},
+            "material_page_range": dict(TEXT, maxLength=500, description="本轮资料任务的 PDF 页码范围"),
             "unified": dict(BOOL, description=("可选：仅 organize。打开主页统一发送入口：一条消息里的多个动作按顺序完成，"
                                                "结果只追加一条 assistant 消息，并返回 unified/route/intake 说明。默认 false，旧调用行为不变。")),
             "request_id": dict(TEXT, maxLength=100, description="前端生成的编号；用于停止与进度轮询"),
@@ -1084,8 +1092,8 @@ SCHEMAS = {
                 "count": {"type": "integer", "minimum": 1, "maximum": 5}}},
             "intake": {"type": "object", "properties": {
                 "requested": {"type": "boolean"}, "upload": {"type": "boolean"},
-                "requires_confirmation": {"type": "boolean", "const": True},
-                "auto_write": {"type": "boolean", "const": False},
+                "requires_confirmation": BOOL,
+                "auto_write": BOOL,
                 "stages": {"type": "array", "items": {"type": "string"}}}},
             "attachment": {"type": "object", "properties": {
                 "purpose": {"type": "string", "enum": ["none", "mistake", "note", "material", "answer",
@@ -1098,23 +1106,20 @@ SCHEMAS = {
     },
     "UnifiedIntakeDirective": {
         "type": "object",
-        "description": ("本条消息里还要求资料预览/入库时返回：只给既有“预览 → 核对 → 确认”流程的入口，"
-                        "聊天本轮不写题库。prepare.json 是可直接提交的请求体，attachment_ids 复用本对话已接受的原文件。"),
+        "description": ("本轮要求资料预览或入库时返回。prepare.json 是资料整理请求体，"
+                        "attachment_ids 复用本对话已接受的原文件，direct_import 指定直接入库。"),
         "required": ["route", "requires_confirmation", "auto_write", "conversation_id", "prepare"],
         "properties": {
             "route": {"type": "string", "const": "materials"},
-            "requires_confirmation": {"type": "boolean", "const": True},
-            "auto_write": {"type": "boolean", "const": False},
+            "requires_confirmation": BOOL,
+            "auto_write": BOOL,
             "stages": {"type": "array", "items": {"type": "string"}},
             "conversation_id": {"type": "string", "description": "预览与聊天结果所属的对话"},
             "endpoints": {"type": "object", "description": "既有资料流程的端点表"},
             "prepare": {"type": "object", "required": ["endpoint", "method", "json"], "properties": {
                 "endpoint": {"type": "string", "const": "/api/materials/jobs"},
                 "method": {"type": "string", "const": "POST"},
-                "json": {"type": "object", "description": "可直接提交的请求体（conversation_id/attachment_ids/source/text）",
-                         "properties": {"conversation_id": {"type": "string"},
-                                        "attachment_ids": {"type": "array", "items": {"type": "string"}},
-                                        "source": {"type": "string"}, "text": {"type": "string"}}},
+                "json": ref("MaterialJobSubmit"),
                 "note": {"type": "string"}}},
         },
     },
@@ -1353,6 +1358,7 @@ SCHEMAS = {
                                "description": ("复用这条对话已接受的原文件（不必让用户重新选择/上传）；"
                                                "需同时提供 conversation_id，附件归属按该对话校验")},
             "metadata": {"type": "object", "description": "来源说明：files / page_range / mode"},
+            "direct_import": dict(BOOL, default=False, description="本对话资料整理成功后直接保存到题库"),
         },
         "additionalProperties": False,
     },

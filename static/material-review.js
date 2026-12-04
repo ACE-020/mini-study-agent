@@ -30,13 +30,15 @@ async function submitOriginalIntake(){
  const fileNames=pending.map(item=>item.file&&item.file.name).filter(Boolean);
  const pageRange=$("#input-page-range").value;
  let draftValue=$("#draft").value;
+ const instruction=draftValue.trim();
+ let attachmentIds=[];
  let imageIds=[...intake.imageIds];
  if(!pending.length&&!draftValue.trim()&&!imageIds.length)return;
  if(pending.length){
   const operation={id:crypto.randomUUID(),type:"intake-prepare",view:"organize",conversationId,stopping:false};
   beginOrganizeOperation(operation);
   if(isConversationCurrent(conversationId))notify("正在准备原始页面，本步骤不调用模型。");
-  try{const form=new FormData();pending.forEach(item=>form.append("files",item.file));form.append("page_range",pageRange);form.append("keep_image_ids",JSON.stringify(imageIds));form.append("request_id",operation.id);if(conversationId)form.append("conversation_id",conversationId);const result=await api("/api/intake/prepare",{method:"POST",body:form});imageIds=result.image_ids;if(result.text)draftValue=insertDraftText(draftValue,{start:draftValue.length,end:draftValue.length},result.text);if(entry){entry.imageIds=[...imageIds];entry.restoredImages=imageIds.length;}const current=isConversationCurrent(conversationId);if(current){intake.imageIds=imageIds;if(result.text){$("#draft").value=draftValue;updateDraft();}}else if(entry){entry.draft=draftValue;entry.draftVersion=(entry.draftVersion||0)+1;cacheDraft(conversationId,draftValue,entry.draftVersion);void patchConversationIntake(conversationId,draftValue,entry.draftVersion);}pending.forEach(item=>item.read=true);if(current)renderFileQueue();}
+  try{const form=new FormData();pending.forEach(item=>form.append("files",item.file));form.append("page_range",pageRange);form.append("keep_image_ids",JSON.stringify(imageIds));form.append("request_id",operation.id);if(conversationId)form.append("conversation_id",conversationId);const result=await api("/api/intake/prepare",{method:"POST",body:form});imageIds=result.image_ids;attachmentIds=result.attachments.map(item=>item.id);if(result.text)draftValue=insertDraftText(draftValue,{start:draftValue.length,end:draftValue.length},result.text);if(entry){entry.imageIds=[...imageIds];entry.restoredImages=imageIds.length;}const current=isConversationCurrent(conversationId);if(current){intake.imageIds=imageIds;if(result.text){$("#draft").value=draftValue;updateDraft();}}else if(entry){entry.draft=draftValue;entry.draftVersion=(entry.draftVersion||0)+1;cacheDraft(conversationId,draftValue,entry.draftVersion);void patchConversationIntake(conversationId,draftValue,entry.draftVersion);}pending.forEach(item=>item.read=true);if(current)renderFileQueue();}
   catch(error){conversationNotice(conversationId,error.message,true);return;}
   finally{endOrganizeOperation(operation);}
  }
@@ -45,7 +47,11 @@ async function submitOriginalIntake(){
  if(entry)entry.submitted=submittedText;
  if(isConversationCurrent(conversationId)){intake.submitted=submittedText;updateButtons();notify("");}
  const shown=text?submittedText:(fileNames.length?`已上传原稿：${fileNames.slice(0,3).join("、")}${fileNames.length>3?" 等":""}`:`已上传 ${queueCount} 份原稿，请根据原图整理。`);
- void sendMessage("请自动辨认原图与以下补充中的笔记、错题并分别整理。原图是主要依据，文字仅辅助。题干公式保留规范LaTeX，不编造用户答案；错题逐步引导，信息不足先在当前对话询问。\n\n"+submittedText,"organize","draft",shown,{new_problem:true,image_ids:imageIds,displayText:shown,instruction:text||"整理这份原稿里的笔记与错题",...(submittedText?{preserve_whitespace:true}:{}),...(conversationId?{conversationId}:{})});
+ void sendMessage("请自动辨认原图与以下补充中的笔记、错题并分别整理。原图是主要依据，文字仅辅助。题干公式保留规范LaTeX，不编造用户答案；错题逐步引导，信息不足先在当前对话询问。\n\n"+submittedText,"organize","draft",shown,{
+  new_problem:true,image_ids:imageIds,displayText:shown,instruction:instruction||"整理这份原稿里的笔记与错题",
+  attachment_ids:attachmentIds,material_page_range:pageRange,
+  ...(submittedText?{preserve_whitespace:true}:{}),...(conversationId?{conversationId}:{})
+ });
 }
 async function organizeExerciseSelection(){const selected=selectedRecords().filter(r=>r.kind==="exercise");if(!selected.length){materialFeedback("先勾选需要归类的练习题；可以跨分页选择。",true);return;}const dialog=document.createElement("dialog");dialog.className="organize-dialog";const title=make("h2","",`整理 ${selected.length} 道练习题的归属`),paper=make("input"),tags=make("input"),feedback=make("p","helper"),keep=make("p","helper","不填写就保留原值。归属可自由命名，例如“2024年上学期期末”；同一题组不受导入批次限制。"),save=make("button","button primary small","确认保存"),close=make("button","button quiet small","取消");paper.placeholder="试卷 / 题组";paper.maxLength=160;tags.placeholder="细题型标签，逗号分隔；填写后替换所选题的标签";dialog.append(title,keep,paper,tags,feedback,close,save);close.onclick=()=>dialog.close();dialog.addEventListener("close",()=>dialog.remove());save.onclick=async()=>{if(!paper.value.trim()&&!tags.value.trim()){feedback.textContent="请填写需要更新的归属或标签。";return;}save.disabled=true;try{await api("/api/exercises/organize",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({confirmed:true,items:selected.map(r=>({id:r.id,revision:materialState.revisions[r.id]})),...(paper.value.trim()?{paper:paper.value.trim()}:{}),...(tags.value.trim()?{tags:parseTagInput(tags.value)}:{})})});dialog.close();await loadMaterials();materialFeedback(`已更新 ${selected.length} 道题的归属 / 标签。`);}catch(error){feedback.textContent=error.message;}finally{save.disabled=false;}};document.body.append(dialog);dialog.showModal();}
 window.addEventListener("DOMContentLoaded",()=>{

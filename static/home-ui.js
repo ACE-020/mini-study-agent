@@ -7,12 +7,12 @@
  *   POST /api/collections                            新建集合
  *   POST /api/conversations/<id>/move                设置 / 移出集合
  *   GET  /api/conversations/<id>/attachments         本对话附件（缩略图 / 预览地址）
- *   POST /api/materials/jobs                         用本对话附件或文字创建资料预览批次
+ *   POST /api/materials/jobs                         用本对话附件或文字整理资料
  *   GET  /api/materials/jobs?conversation_id=<id>    按对话读回批次状态
  *   GET  /api/materials/jobs/<id>                    轮询批次状态
- *   POST /api/materials/jobs/<id>/(cancel|retry)     停止 / 重试
+ *   POST /api/materials/jobs/<id>/(cancel|retry|import) 停止 / 重试 / 入库已有预览
  *
- * 确认入库仍由资料页原有的核对面板完成（openMaterialJob），聊天里只放批次入口与状态。
+ * 直接入库显示服务端回执，需要核对时打开原有核对面板。
  */
 (function () {
   const $ = (selector) => document.querySelector(selector);
@@ -447,17 +447,17 @@
   // ------------------------------------------------------------------ 资料批次
   // 这一轮提交的文字里哪些是“资料内容”、哪些只是“把这页入库”这类指令。
   // 只有指令的请求保持等待补资料；随本轮一起提交的题目直接进预览，不让用户重复粘贴。
-  const INTAKE_VERBS = "入库|导入|录入|添加|上传|收录|保存|存进题库|存到题库|放进题库|放到题库|预览|整理成题目|整理一下";
-  const INTAKE_NOUNS = "学习资料|资料|练习册|试卷|习题册|题目|这些题|这页题|这页|附件|文件";
-  const INTAKE_NOUN_PHRASE = `(?:这|那)?\\s*(?:一|1)?\\s*(?:份|页|些|批|本)?\\s*(?:${INTAKE_NOUNS})`;
+  const INTAKE_VERBS = "(?:直接\\s*)?(?:整理(?:后|并|好|完)?\\s*)?(?:直接\\s*)?(?:入库|(?:导入|录入|收录|添加)(?:到)?(?:资料库|题库)?|上传|保存到题库|保存|存进题库|存到题库|存入题库|放进题库|放到题库|(?:先|只)?预览|整理成题目|整理一下)";
+  const INTAKE_NOUNS = "学习资料|资料|练习册|试卷|习题册|题目|这些题|这道题|这页题|这页|这批|这份|PDF|TXT|附件|文件|文档|图片|截图";
+  const INTAKE_NOUN_PHRASE = `(?:这|那)?\\s*(?:一|1)?\\s*(?:份|页|些|批|本|个|张)?\\s*(?:${INTAKE_NOUNS})`;
   const INTAKE_VERB_FIRST = `(?:${INTAKE_VERBS})\\s*(?:${INTAKE_NOUN_PHRASE})?`;
   const INTAKE_NOUN_FIRST =
-    `(?:把|将)?\\s*(?:这|那)?\\s*(?:一|1)?\\s*(?:份|页|些|批|本)?\\s*(?:${INTAKE_NOUNS})?\\s*(?:都|全部)?\\s*(?:${INTAKE_VERBS})`;
+    `(?:把|将)?\\s*(?:${INTAKE_NOUN_PHRASE})?\\s*(?:都|全部)?\\s*(?:${INTAKE_VERBS})`;
   const INTAKE_ONLY_LINE = new RegExp(
-    `^(?:请|帮我|麻烦|我想|我要)?\\s*(?:${INTAKE_NOUN_FIRST}|${INTAKE_VERB_FIRST})\\s*(?:吧|呢|一下|好吗)?\\s*[。.!！?？]?$`
+    `^(?:不用核对[，,]\\s*)?(?:请|帮我|麻烦|我想|我要)*\\s*(?:${INTAKE_NOUN_FIRST}|${INTAKE_VERB_FIRST})\\s*(?:吧|呢|一下|好吗)?\\s*[。.!！?？]?$`, "i"
   );
   const TRAILING_INTAKE = new RegExp(
-    `(?:^|(?<=[\\s，,。；;]))(?:请|帮我|麻烦|我){0,3}\\s*(?:${INTAKE_NOUN_FIRST}|${INTAKE_VERB_FIRST})\\s*[。.!！]?$`
+    `(?:^|(?<=[\\s，,。；;]))(?:请|帮我|麻烦|我){0,3}\\s*(?:${INTAKE_NOUN_FIRST}|${INTAKE_VERB_FIRST})\\s*[。.!！]?$`, "i"
   );
 
   function materialTextFromTurn(text) {
@@ -550,8 +550,9 @@
     const card = make("section", "home-batch-card");
     card.dataset.batchStatus = batch.status || "pending";
     const head = make("header", "home-batch-head");
-    head.append(make("strong", "home-batch-title", "资料批次"),
-      make("span", "home-batch-state", BATCH_LABELS[batch.status] || "处理中"));
+    head.append(make("strong", "home-batch-title", "练习资料"),
+      make("span", "home-batch-state", batch.status === "pending" && batch.directImport
+        ? "等待资料" : BATCH_LABELS[batch.status] || "处理中"));
     card.append(head);
     if (job && job.source) card.append(make("p", "home-batch-note", `来源：${job.source}`));
     if (job && job.status === "ready") {
@@ -562,10 +563,11 @@
       const added = Number(receipt.added || 0);
       const duplicates = Number(receipt.duplicates || 0);
       card.append(make("p", "home-batch-note",
-        `已确认入库：新增 ${added} 道题${duplicates ? `，${duplicates} 道相同原题未重复写入` : ""}。可在练习资料里查看。`));
+        `${batch.directImport ? "已入库" : "已确认入库"}：新增 ${added} 道题${duplicates ? `，${duplicates} 道相同原题未重复写入` : ""}。可在练习资料里查看。`));
     } else if (batch.status === "pending") {
       card.append(make("p", "home-batch-note",
-        batch.materialText
+        batch.directImport ? "可以上传文件、粘贴题目，或使用本对话已上传的文件入库。"
+          : batch.materialText
           ? "用这条对话里的附件或本轮提交的文字创建预览；确认前不会写入题库。"
           : "用这条对话里的附件创建预览；如果这轮只说了“入库”，把题目贴进输入框也能直接创建。确认前不会写入题库。"));
     }
@@ -580,8 +582,8 @@
       return button;
     };
     if (batch.status === "pending") {
-      const available = (fileEntries || []).filter((item) => item.available && item.id);
-      addButton("从本对话文件创建预览", "button secondary small", async (button) => {
+      const available = filesFor === id ? fileEntries.filter((item) => item.available && item.id) : [];
+      addButton(batch.directImport ? "整理本对话文件并入库" : "从本对话文件创建预览", "button secondary small", async (button) => {
         if (!available.length) {
           notify("这条对话还没有可复用的附件。", true, "organize");
           return;
@@ -589,7 +591,7 @@
         button.disabled = true;
         await createBatch(id, { attachmentIds: available.map((item) => item.id) });
       }, !available.length);
-      addButton("只用输入框文字创建预览", "button quiet small", async (button) => {
+      addButton(batch.directImport ? "整理输入框文字并入库" : "只用输入框文字创建预览", "button quiet small", async (button) => {
         // 优先用本轮已提交的文字（发送后草稿可能已清空），没有再用输入框里的内容。
         const current = batchOf(id) || {};
         const text = current.materialText || (nodes.draft ? nodes.draft.value.trim() : "");
@@ -612,11 +614,14 @@
     if (batch.status === "imported") {
       addButton("打开题库", "button secondary small", async () => {
         if (typeof showView === "function") showView("materials");
+        if (batch.directImport && typeof loadMaterials === "function") await loadMaterials();
       });
     }
     if (["failed", "cancelled"].includes(batch.status)) {
       addButton("重试这批", "button secondary small", async () => { await actOnBatch(id, "retry"); }, !job || !job.id);
-      addButton("重新创建预览", "text-button", async () => { setBatch(id, { status: "pending", job: null, error: "" }); });
+      addButton(batch.directImport ? "重新选择资料" : "重新创建预览", "text-button", async () => {
+        setBatch(id, { status: "pending", job: null, error: "" });
+      });
     }
     card.append(actions);
     box.append(card);
@@ -627,13 +632,16 @@
     if (!id) return;
     const attachmentIds = (options && options.attachmentIds) || [];
     const text = (options && options.text) || "";
+    const { directImport, pageRange } = batchOf(id) || {};
     clearReceipt(id); // 新批次开始后，上一条“已入库”回执不再代表当前状态。
-    setBatch(id, { status: "submitting", attachmentIds, job: null, error: "", conversationId: id });
+    const submitted = setBatch(id, { status: "submitting", attachmentIds, job: null, error: "", conversationId: id });
     try {
       const body = {
         conversation_id: id,
         ...(attachmentIds.length ? { attachment_ids: attachmentIds } : {}),
         ...(text ? { text } : {}),
+        ...(pageRange ? { page_range: pageRange } : {}),
+        ...(directImport ? { direct_import: true } : {}),
         ...(options && options.source ? { source: options.source } : {}),
       };
       const result = await api("/api/materials/jobs", {
@@ -641,11 +649,27 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body),
       });
-      setBatch(id, { status: (result.job && result.job.status) || "queued", job: result.job, error: "" });
-      schedulePoll(id);
+      if (batchOf(id) === submitted) updateBatchJob(id, result.job);
     } catch (error) {
-      setBatch(id, { status: "failed", error: error.message });
+      if (batchOf(id) === submitted) setBatch(id, { status: "failed", error: error.message });
     }
+  }
+
+  function updateBatchJob(id, job) {
+    if (job.status === "imported" && job.receipt) {
+      const alreadyShown = batchOf(id)?.receipt?.jobId === job.id;
+      const receipt = { ...job.receipt, jobId: job.id, source: job.source, directImport: true };
+      setBatch(id, { status: job.status, job, receipt, error: "", directImport: true });
+      writeReceipt(id, receipt);
+      if (!alreadyShown && typeof loadMaterials === "function") void loadMaterials();
+      return;
+    }
+    setBatch(id, {
+      status: job.status, job, error: job.error || "",
+      directImport: Boolean(job.direct_import),
+      attachmentIds: job.attachment_ids || [],
+    });
+    if (job.status === "queued" || job.status === "running") schedulePoll(id);
   }
 
   function schedulePoll(conversationId) {
@@ -663,12 +687,11 @@
     if (!batch || !batch.job || !batch.job.id) return;
     try {
       const result = await api(`/api/materials/jobs/${encodeURIComponent(batch.job.id)}`);
-      const job = result.job || {};
-      setBatch(conversationId, { status: job.status || batch.status, job, error: job.error || "" });
-      if (job.status === "queued" || job.status === "running") schedulePoll(conversationId);
+      if (batchOf(conversationId)?.job?.id === batch.job.id) updateBatchJob(conversationId, result.job);
     } catch (error) {
+      if (batchOf(conversationId)?.job?.id !== batch.job.id) return;
       if (error.status === 404) {
-        setBatch(conversationId, { status: "failed", error: "批次已过期，请重新创建预览。" });
+        setBatch(conversationId, { status: "failed", error: "资料任务已过期，请重新提交。" });
       } else {
         schedulePoll(conversationId);
       }
@@ -681,8 +704,7 @@
     try {
       const result = await api(`/api/materials/jobs/${encodeURIComponent(batch.job.id)}/${action}`, { method: "POST" });
       const job = result.job || batch.job;
-      setBatch(conversationId, { status: job.status || batch.status, job, error: job.error || "" });
-      if (job.status === "queued" || job.status === "running") schedulePoll(conversationId);
+      if (batchOf(conversationId)?.job?.id === batch.job.id) updateBatchJob(conversationId, job);
     } catch (error) {
       setBatch(conversationId, { error: error.message });
     }
@@ -699,18 +721,13 @@
         // 不再保留旧的 ready 卡片（否则会误显示“尚未入库”）。
         const receipt = readReceipt(id);
         if (receipt && !(batchOf(id) && batchOf(id).job)) {
-          setBatch(id, { status: "imported", receipt, job: null, error: "", attachmentIds: [] });
+          setBatch(id, { status: "imported", receipt, job: null, error: "", attachmentIds: [],
+            directImport: Boolean(receipt.directImport) });
         }
         return;
       }
       if (batches.has(id) && job.id !== (batchOf(id).job || {}).id) return;
-      setBatch(id, {
-        status: job.status || "queued",
-        job,
-        error: job.error || "",
-        attachmentIds: job.attachment_ids || [],
-      });
-      if (job.status === "queued" || job.status === "running") schedulePoll(id);
+      updateBatchJob(id, job);
     } catch (error) {
       /* 批次列表暂不可用时不虚构状态；卡片保持空白。 */
     }
@@ -736,7 +753,7 @@
       duplicates: Number(info.duplicates || 0),
       at: new Date().toISOString(),
     };
-    setBatch(conversationId, { status: "imported", receipt, job: null, error: "" });
+    setBatch(conversationId, { status: "imported", receipt, job: null, error: "", directImport: false });
     writeReceipt(conversationId, receipt);
   }
 
@@ -746,17 +763,38 @@
     if (typeof openMaterialJob === "function") void openMaterialJob(jobId, true);
   }
 
-  // 统一入口返回的资料入库约定：先放卡片，本对话已有附件时直接发起批次（不再让用户重传）。
+  async function importCurrentPreview(id, job) {
+    setBatch(id, { status: "submitting", directImport: true, error: "" });
+    try {
+      const result = await api(`/api/materials/jobs/${encodeURIComponent(job.id)}/import`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ conversation_id: id, confirmed: true }),
+      });
+      if (batchOf(id)?.job?.id === job.id) updateBatchJob(id, result.job);
+    } catch (error) {
+      if (batchOf(id)?.job?.id === job.id) {
+        setBatch(id, { status: "ready", directImport: false, error: error.message });
+      }
+    }
+  }
+
   function handleUnifiedIntake(intake, conversationId, text) {
     if (!intake) return;
     const id = conversationId || currentConversationId();
     if (!id) return;
     const prepare = intake.prepare || {};
     const payload = prepare.json || {};
+    const directImport = intake.auto_write === true;
     const attachmentIds = Array.isArray(payload.attachment_ids) ? payload.attachment_ids.slice() : [];
     if (typeof panels === "object" && panels && panels.getState().right.open) void loadFiles(id);
     // 本轮随消息一起提交的题目文字直接建预览；纯“把这页入库”这类指令不当作题目。
     const materialText = attachmentIds.length ? "" : materialTextFromTurn(text);
+    const previous = batchOf(id);
+    if (directImport && !attachmentIds.length && !materialText && previous?.status === "ready" && previous.job) {
+      void importCurrentPreview(id, previous.job);
+      return;
+    }
     setBatch(id, {
       status: "pending",
       attachmentIds,
@@ -764,6 +802,8 @@
       error: "",
       conversationId: id,
       materialText,
+      directImport,
+      pageRange: payload.page_range || "",
     });
     if (attachmentIds.length) {
       void createBatch(id, { attachmentIds });
