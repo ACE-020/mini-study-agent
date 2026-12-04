@@ -1,4 +1,4 @@
-"""会话隔离的资料整理队列：仅生成预览，绝不在后台写入题库。"""
+"""会话隔离的资料整理队列。"""
 
 from collections import deque
 from copy import deepcopy
@@ -14,9 +14,10 @@ from materials import MaterialBatchError
 
 
 class MaterialJobs:
-    def __init__(self, make_parser, workers=2, make_visual_parser=None):
+    def __init__(self, make_parser, workers=2, make_visual_parser=None, save_import=None):
         self.make_parser = make_parser
         self.make_visual_parser = make_visual_parser or make_parser
+        self.save_import = save_import
         self.sequences = {}
         self.worker_count = workers
         self.jobs = {}
@@ -25,7 +26,7 @@ class MaterialJobs:
         self.started = False
 
     def submit(self, owner, text, source, documents=None, metadata=None, source_files=None,
-               conversation_id=None, attachment_ids=None):
+               conversation_id=None, attachment_ids=None, direct_import=False):
         if not isinstance(text, str) or (not text.strip() and not documents) or len(text) > 80000:
             raise ValueError("请提供 1 到 80000 字的资料。")
         if not isinstance(source, str) or not source.strip() or len(source) > 180:
@@ -56,6 +57,7 @@ class MaterialJobs:
                    "documents": documents or [], "metadata": metadata, "image_bytes": size,
                    "source_files":source_files or [],"segments":{},
                    "conversation_id": conversation_id,
+                   "direct_import": direct_import, "receipt": None,
                    "attachment_ids": list(attachment_ids or [])}
             self.jobs[job["id"]] = job
             self.queue.append(job["id"])
@@ -76,6 +78,10 @@ class MaterialJobs:
         # 主页统一入口按对话归属批次：同一浏览器里换一条对话不应看到另一条的预览。
         result["conversation_id"]=job.get("conversation_id")
         result["attachment_ids"]=list(job.get("attachment_ids") or [])
+        if job["direct_import"]:
+            result["direct_import"] = True
+        if job["receipt"] is not None:
+            result["receipt"] = dict(job["receipt"])
         if detail:
             result.update(text=job["text"], result=deepcopy(job["result"]), documents=[{key: value for key, value in doc.items() if key != "image"} for doc in job["documents"]])
         return result
@@ -99,6 +105,25 @@ class MaterialJobs:
     def documents(self, owner, identity):
         with self.condition:
             return deepcopy(self._owned(owner, identity)["documents"])
+
+    def _import_job(self, job):
+        result = job["result"]
+        if result.get("failures") or not result["exercises"]:
+            raise ValueError("没有完整的题目整理结果，资料未入库。")
+        receipt = self.save_import(job, result["exercises"])
+        job.update(status="imported", receipt=receipt, updated_at=time.time())
+
+    def import_preview(self, owner, identity, conversation_id):
+        with self.condition:
+            job = self._owned(owner, identity)
+            if not conversation_id or job["conversation_id"] != conversation_id:
+                raise KeyError(identity)
+            if job["status"] == "imported":
+                return self._public(job)
+            if job["status"] != "ready":
+                raise ValueError("这份资料还没有完整的整理结果，未入库。")
+            self._import_job(job)
+            return self._public(job)
 
     def cancel(self, owner, identity):
         with self.condition:
@@ -168,7 +193,11 @@ class MaterialJobs:
                 token.check()
                 with self.condition:
                     if job["token"] is token and job["status"] != "cancelled":
-                        job.update(status="ready", result=result, updated_at=time.time())
+                        job.update(result=result, updated_at=time.time())
+                        if job["direct_import"]:
+                            self._import_job(job)
+                        else:
+                            job["status"] = "ready"
             except OperationCancelled:
                 with self.condition:
                     if job["token"] is token:

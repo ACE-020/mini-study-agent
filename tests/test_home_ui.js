@@ -711,6 +711,30 @@ test("确认入库后同一对话的卡片换成可信回执，刷新后仍按�
   assert.match(restored.textContent, /新增 3 道题/);
 });
 
+test("直接入库提交原题文字，只在收到服务端回执后显示已入库", async () => {
+  const conversations = [{ id: "conv-a", title: "导数", collection_id: null, message_count: 1 }];
+  const job = { id: "job-direct", status: "running", direct_import: true, source: "对话资料" };
+  const harness = createHarness({ conversations, apiHandler: (url, options) => {
+    if (url === "/api/materials/jobs" && options.method === "POST") return { job };
+    if (url === "/api/materials/jobs/job-direct") {
+      return { job: { ...job, status: "imported", receipt: { added: 2, duplicates: 1, total: 2 } } };
+    }
+  } });
+  harness.window.homeUnifiedIntake({ auto_write: true }, "conv-a", "求 f(x)=x^2 的导数。\n直接入库");
+  await harness.flush();
+  const request = harness.calls.api.find(item => item.url === "/api/materials/jobs");
+  assert.deepEqual(JSON.parse(request.options.body), {
+    conversation_id: "conv-a", text: "求 f(x)=x^2 的导数。", direct_import: true,
+  });
+  assert.equal(harness.el.batches.childNodes[0].dataset.batchStatus, "running");
+  harness.clock.advance(1200);
+  await harness.flush();
+  const card = harness.el.batches.childNodes[0];
+  assert.equal(card.dataset.batchStatus, "imported");
+  assert.match(card.textContent, /新增 2 道题，1 道相同原题未重复写入/);
+  assert.deepEqual(harness.calls.openMaterial, []);
+});
+
 test("只有文字时给出创建预览按钮，并用输入框文字提交", async () => {
   const apiHandler = (url, options) => {
     if (url === "/api/materials/jobs" && options.method === "POST") {

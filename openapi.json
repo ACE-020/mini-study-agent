@@ -2094,7 +2094,7 @@
         "tags": [
           "资料整理"
         ],
-        "description": "提交后立即返回 202 与任务 id，后台线程去识别/拆题；用户核对预览后才入库。表单一式（带 files）、JSON 的 source_file_ids 与 text 三种来源都支持。主页可直接复用这条对话已接受的原文件：传 conversation_id + attachment_ids，不必让用户重新选择/上传；附件归属按该对话校验，混用其他对话的附件返回 404。确认入库仍走 POST /api/exercises（confirmed=true），本接口从不写题库。",
+        "description": "提交后立即返回 202 与任务 id，后台线程识别并拆题。表单一式（带 files）、JSON 的 source_file_ids 与 text 三种来源都支持。主页可直接复用这条对话已接受的原文件：传 conversation_id + attachment_ids，不必让用户重新选择/上传；附件归属按该对话校验，混用其他对话的附件返回 404。默认返回待核对预览，确认后调用 POST /api/exercises。聊天里的明确入库请求可传 direct_import=true，题库写入成功后任务状态为 imported，并返回回执。",
         "requestBody": {
           "content": {
             "multipart/form-data": {
@@ -2220,11 +2220,11 @@
     },
     "/api/materials/jobs/<identity>/<action>": {
       "post": {
-        "summary": "任务操作：停止 / 移除 / 重试",
+        "summary": "任务操作：停止 / 移除 / 重试 / 入库",
         "tags": [
           "资料整理"
         ],
-        "description": "action=cancel 只停止（预览保留）；remove 从列表移除；retry 只重做失败的页（已成功部分复用缓存）。",
+        "description": "cancel 停止；remove 移除；retry 重做失败部分。import 将本对话的完整预览直接入库，需要 JSON 正文含 conversation_id 和 confirmed=true。",
         "parameters": [
           {
             "name": "identity",
@@ -2245,7 +2245,8 @@
               "enum": [
                 "cancel",
                 "remove",
-                "retry"
+                "retry",
+                "import"
               ]
             }
           }
@@ -3807,6 +3808,19 @@
             "maxLength": 80000,
             "description": "可选：仅 organize 且 unified=true。用户本轮自己输入的指令，只用于动作分派；OCR 转写、原稿拼接等资料不要放在这里。省略时用 message。"
           },
+          "attachment_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 20,
+            "description": "统一发送时，本轮用于整理资料的原文件 id。"
+          },
+          "material_page_range": {
+            "type": "string",
+            "maxLength": 500,
+            "description": "本轮资料任务的 PDF 页码范围"
+          },
           "unified": {
             "type": "boolean",
             "description": "可选：仅 organize。打开主页统一发送入口：一条消息里的多个动作按顺序完成，结果只追加一条 assistant 消息，并返回 unified/route/intake 说明。默认 false，旧调用行为不变。"
@@ -5198,9 +5212,27 @@
               "queued",
               "running",
               "ready",
+              "imported",
               "failed",
               "cancelled"
             ]
+          },
+          "direct_import": {
+            "type": "boolean"
+          },
+          "receipt": {
+            "type": "object",
+            "properties": {
+              "added": {
+                "type": "integer"
+              },
+              "duplicates": {
+                "type": "integer"
+              },
+              "total": {
+                "type": "integer"
+              }
+            }
           },
           "created_at": {
             "type": "number",
@@ -5376,6 +5408,11 @@
           "metadata": {
             "type": "object",
             "description": "来源说明：files / page_range / mode"
+          },
+          "direct_import": {
+            "type": "boolean",
+            "default": false,
+            "description": "本对话资料整理成功后直接保存到题库"
           }
         },
         "additionalProperties": false
@@ -6813,7 +6850,7 @@
       },
       "UnifiedIntakeDirective": {
         "type": "object",
-        "description": "本条消息里还要求资料预览/入库时返回：只给既有“预览 → 核对 → 确认”流程的入口，聊天本轮不写题库。prepare.json 是可直接提交的请求体，attachment_ids 复用本对话已接受的原文件。",
+        "description": "本轮要求资料预览或入库时返回。prepare.json 是资料整理请求体，attachment_ids 复用本对话已接受的原文件，direct_import 指定直接入库。",
         "required": [
           "route",
           "requires_confirmation",
@@ -6827,12 +6864,10 @@
             "const": "materials"
           },
           "requires_confirmation": {
-            "type": "boolean",
-            "const": true
+            "type": "boolean"
           },
           "auto_write": {
-            "type": "boolean",
-            "const": false
+            "type": "boolean"
           },
           "stages": {
             "type": "array",
@@ -6865,25 +6900,7 @@
                 "const": "POST"
               },
               "json": {
-                "type": "object",
-                "description": "可直接提交的请求体（conversation_id/attachment_ids/source/text）",
-                "properties": {
-                  "conversation_id": {
-                    "type": "string"
-                  },
-                  "attachment_ids": {
-                    "type": "array",
-                    "items": {
-                      "type": "string"
-                    }
-                  },
-                  "source": {
-                    "type": "string"
-                  },
-                  "text": {
-                    "type": "string"
-                  }
-                }
+                "$ref": "#/components/schemas/MaterialJobSubmit"
               },
               "note": {
                 "type": "string"
@@ -6962,12 +6979,10 @@
                 "type": "boolean"
               },
               "requires_confirmation": {
-                "type": "boolean",
-                "const": true
+                "type": "boolean"
               },
               "auto_write": {
-                "type": "boolean",
-                "const": false
+                "type": "boolean"
               },
               "stages": {
                 "type": "array",
