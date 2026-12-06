@@ -23,6 +23,31 @@ from unified_chat import (ATTACHMENT_PURPOSE_QUESTION, attachment_policy, finali
 SYSTEM_PROMPT = STUDY_PROMPT #获得提示词
 
 
+def intent_summary(plan):
+    """把本轮意图解析压成面板可读的结论与依据，供「查看本次处理过程」核对。
+    验收关注的四类：普通答疑、题库选题、自行出题、笔记/错题整理。
+    """
+    data = plan.to_dict()
+    actions = data.get("actions") or []
+    practice = data.get("practice") or {}
+    intake = data.get("intake") or {}
+    kinds = []
+    if any(item.get("key") in ("organize_mistake", "organize_note") for item in actions):
+        kinds.append("笔记/错题整理")
+    if practice.get("requested"):
+        kinds.append("自行出题" if practice.get("mode") == "generate" else "题库选题")
+    if not kinds:
+        kinds.append("普通答疑")
+    return {
+        "判定意图": " + ".join(kinds),
+        "全部动作": [item.get("label") for item in actions] or None,
+        "练习来源": practice.get("mode") if practice.get("requested") else None,
+        "练习数量": practice.get("count") if practice.get("requested") else None,
+        "资料入库": bool(intake.get("requested")),
+        "附件用途": (data.get("attachment") or {}).get("purpose"),
+    }
+
+
 class StudyAgent:
     def __init__(self, client, tools, trace=None, max_rounds=6):
         """
@@ -364,6 +389,8 @@ class StudyAgent:
         # 统一入口的意图解析：纯文本提问只有“直接提问”，附件始终是可选材料。
         plan = plan or plan_turn(intent_text, has_attachment=bool(images or attachment_text), task=task)
         self.plan = plan
+        # 先记录本轮意图判定，再进入动作与提示词组装；面板里可逐轮核对分流是否正确。
+        self.trace("本轮意图", intent_summary(plan))
         if new_problem:
             self.current_topic = None
             self.current_tags = []
@@ -503,6 +530,14 @@ class StudyAgent:
             if cancel_token:
                 cancel_token.check()
             self.trace("请求模型", {"round": round_index + 1})
+            # 供「查看本次处理过程」核对：本轮实际发给模型的系统提示词。
+            # 只取 role=system 的条目（含程序按动作追加的片段），不含用户消息与附件内容。
+            self.trace("本轮系统提示词", {
+                "round": round_index + 1,
+                "content": "\n\n".join(
+                    item["content"] for item in messages
+                    if item.get("role") == "system" and isinstance(item.get("content"), str)),
+            })
             def request_message():
                 if isinstance(self.client, ModelClient):
                     return self.client.complete(messages, schemas, cancel_token=cancel_token)

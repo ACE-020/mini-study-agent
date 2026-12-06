@@ -37,7 +37,7 @@ const imageFile={name:'fresh-page.png',mimeType:'image/png',buffer:Buffer.from('
   const reopened=await context.newPage();await reopened.goto(base);await ready(reopened);await reopened.waitForFunction(()=>document.querySelector('#draft').value==='当前页仍可继续编辑');
   assert.equal(await reopened.locator('#draft').inputValue(),'当前页仍可继续编辑');await reopened.close();
 
-  // Suggested follow-ups appear after the assistant, on its left edge; never while processing.
+  // Suggested follow-ups appear after the assistant, in the same scroll flow; never while processing.
   const chatBodies=[];let signalChatStarted;
   const chatStarted=new Promise(resolve=>{signalChatStarted=resolve;});
   await page.route('**/api/chat',async route=>{
@@ -52,8 +52,21 @@ const imageFile={name:'fresh-page.png',mimeType:'image/png',buffer:Buffer.from('
   assert.equal(typeof releaseAnswer,'function');releaseAnswer();
   await page.locator('#organize-suggestions').waitFor({state:'visible'});
   assert.match(await page.locator('#organize-suggestions').innerText(),/建议追问/);
-  const button=await page.locator('#practice-current').boundingBox();const messages=await page.locator('#organize-messages').boundingBox();
-  assert.ok(Math.abs(button.x-messages.x)<2,JSON.stringify({button,messages}));
+  // 建议追问要排在助手回答下方、和对话一起滚动，不能再固定在输入框上方遮挡回答。
+  const layout=await page.evaluate(()=>{
+    const scroller=document.querySelector('#home-chat-scroll');
+    const last=[...document.querySelectorAll('#organize-messages .message')].at(-1);
+    const suggestions=document.querySelector('#organize-suggestions');
+    const button=document.querySelector('#practice-current');
+    const answer=last.getBoundingClientRect(),suggest=suggestions.getBoundingClientRect();
+    return {
+      inScroller:Boolean(scroller&&scroller.contains(suggestions)&&scroller.contains(button)),
+      afterAnswer:Boolean(last.compareDocumentPosition(suggestions)&Node.DOCUMENT_POSITION_FOLLOWING),
+      belowAnswer:suggest.top>=answer.bottom-1,
+      scrolls:Number(getComputedStyle(scroller).overflowY)==="auto",
+    };
+  });
+  assert.deepEqual(layout,{inScroller:true,afterAnswer:true,belowAnswer:true,scrolls:true},JSON.stringify(layout));
   assert.equal(await page.locator('.message.user').count(),1);
   if(process.env.STUDY_POLISH_SCREENSHOT){await page.evaluate(()=>scrollTo(0,0));await page.screenshot({path:process.env.STUDY_POLISH_SCREENSHOT,fullPage:true});}
   await page.locator('#practice-current').click();

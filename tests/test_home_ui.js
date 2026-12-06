@@ -645,8 +645,7 @@ test("资料入库约定：复用本对话附件创建批次，可核对时打�
   const card = harness.el.batches.childNodes[0];
   assert.equal(card.dataset.batchStatus, "ready");
   assert.match(card.textContent, /2 道题/);
-  const open = card.childNodes
-    .find((node) => node.className === "home-batch-actions")
+  const open = card.querySelector(".home-batch-actions")
     .childNodes.find((node) => node.textContent === "打开核对");
   assert.ok(open, "可核对时应给出打开核对按钮");
   fire(open, "click", {});
@@ -691,8 +690,7 @@ test("确认入库后同一对话的卡片换成可信回执，刷新后仍按�
   assert.doesNotMatch(card.textContent, /尚未入库/);
   // 回执写入本地存储，刷新后可按同一对话读回
   assert.ok(harness.storage.has("home-material-import:conv-a"));
-  const bank = card.childNodes
-    .find((node) => node.className === "home-batch-actions")
+  const bank = card.querySelector(".home-batch-actions")
     .childNodes.find((node) => node.textContent === "打开题库");
   assert.ok(bank, "已入库后应能打开题库");
   fire(bank, "click", {});
@@ -755,8 +753,7 @@ test("只有文字时给出创建预览按钮，并用输入框文字提交", as
 
   const card = harness.el.batches.childNodes[0];
   assert.equal(card.dataset.batchStatus, "pending");
-  const textButton = card.childNodes
-    .find((node) => node.className === "home-batch-actions")
+  const textButton = card.querySelector(".home-batch-actions")
     .childNodes.find((node) => node.textContent === "只用输入框文字创建预览");
   assert.ok(textButton, "没有附件时应提供纯文字预览入口");
   fire(textButton, "click", {});
@@ -833,8 +830,7 @@ test("只提到“添加学习资料 / 入库”而不带内容时保持等待�
     );
     const card = harness.el.batches.childNodes[0];
     assert.equal(card.dataset.batchStatus, "pending");
-    const textButton = card.childNodes
-      .find((node) => node.className === "home-batch-actions")
+    const textButton = card.querySelector(".home-batch-actions")
       .childNodes.find((node) => node.textContent === "只用输入框文字创建预览");
     assert.equal(textButton.disabled, true, "没有可复用的文字时按钮保持禁用并等待资料");
   }
