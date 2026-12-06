@@ -689,6 +689,26 @@ body.home-shell .view:not(.home-view) {
   flex-direction: column;
 }
 
+/* 整段对话一起滚动：回答、本次已保存内容、资料批次、建议追问、处理过程
+   按文档顺序排在同一个滚动区里，谁都不会固定占据输入框上方的位置。 */
+.home-chat-scroll {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  scrollbar-width: thin;
+  scrollbar-color: #e1ddec transparent;
+}
+
+/* 空白会话里滚动区没有内容：不再让 flex 占满高度，引导语与输入框仍然贴近顶部。 */
+.home-panels[data-home-empty="true"] .home-chat-scroll {
+  flex: 0 0 auto;
+  overflow: visible;
+}
+
 /* 空白会话：引导语与输入框作为一组贴近顶部，给下面的真实输入区留出高度。
    出现消息后只保留输入框在底部，消息区自行滚动。
    三行说明同一字号（取旧标题与旧副文案之间），第四行只作提示。 */
@@ -784,14 +804,12 @@ body.home-shell .view:not(.home-view) {
 }
 
 #organize-messages {
-  flex: 1;
+  flex: 0 0 auto;
   min-height: 0;
   max-height: none;
   margin: 0;
   padding: 10px clamp(16px, 4vw, 56px) 8px;
-  overflow-y: auto;
-  overscroll-behavior: contain;
-  scrollbar-gutter: stable;
+  overflow: visible;
 }
 
 #organize-messages > * {
@@ -829,7 +847,7 @@ body.home-shell .view:not(.home-view) {
   flex: none;
   max-width: 840px;
   margin: 0 auto;
-  padding: 0 clamp(16px, 4vw, 56px);
+  padding: 0;
   width: 100%;
 }
 
@@ -843,10 +861,75 @@ body.home-shell .view:not(.home-view) {
   font-size: 12px;
 }
 
+/* 本次已保存内容：每条默认收成一行摘要，展开后才显示正文，
+   长笔记 / 长错题不再把对话顶掉一大截。 */
+.home-results .record-card {
+  padding: 10px 12px;
+  border-radius: 12px;
+}
+
+.home-results .record-card + .record-card {
+  margin-top: 8px;
+}
+
+.home-results .record-card-top {
+  margin-bottom: 0;
+  min-height: 22px;
+}
+
+.home-results .record-card.is-collapsed .record-card-top {
+  margin-bottom: 0;
+}
+
+.home-results .record-card:not(.is-collapsed) .record-card-top {
+  margin-bottom: 12px;
+}
+
+.home-results .record-identity {
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.home-results .record-identity .topic-tag {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.record-collapse-toggle {
+  margin-left: auto;
+  margin-right: 10px;
+  padding: 0 6px;
+  color: #6b5fa6;
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
+.record-card-summary {
+  margin: 4px 0 0;
+  color: #6b6285;
+  font-size: 12px;
+  line-height: 1.7;
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.record-card-summary[hidden],
+.home-results .record-card.is-collapsed .record-card-body,
+.home-results .record-card:not(.is-collapsed) .record-card-summary {
+  display: none;
+}
+
 #organize-trace {
   max-width: 840px;
   margin: 0 auto;
-  padding: 0 clamp(16px, 4vw, 56px);
+  padding: 0 clamp(16px, 4vw, 56px) 10px;
   width: 100%;
 }
 
@@ -860,11 +943,23 @@ body.home-shell .view:not(.home-view) {
   max-width: 840px;
 }
 
+/* 建议追问排在助手回答下方，跟着对话一起滚动；没有回答时彻底不占位。 */
 #organize-suggestions {
   flex: none;
+  width: 100%;
   max-width: 840px;
   margin: 0 auto;
-  padding: 0 clamp(16px, 4vw, 56px) 8px;
+  padding: 0 0 10px;
+}
+
+/* 建议追问与回答同一条左边界，不再居中缩成一小块。 */
+#organize-suggestions.contextual-actions {
+  align-items: flex-start;
+  margin: 12px auto 4px;
+}
+
+#organize-suggestions[hidden] {
+  display: none !important;
 }
 
 /* 旧补充输入框只保留队列渲染，不再作为可见输入；唯一可见输入是 #draft。 */
@@ -1521,6 +1616,14 @@ body.home-shell .view:not(.home-view) {
     padding: 8px 14px 4px;
   }
 
+  /* 小屏没有 840px 居中列：结果、批次、建议追问与消息用同一条 14px 边距。 */
+  .home-results,
+  .home-chat-batches,
+  #organize-suggestions {
+    padding-left: 14px;
+    padding-right: 14px;
+  }
+
   .home-composer-wrap {
     padding: 0 10px 10px;
   }
@@ -1989,11 +2092,26 @@ body.home-shell .view:not(.home-view) {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  padding: 0 16px 6px;
+  width: 100%;
+  max-width: 840px;
+  margin: 0 auto;
+  padding: 0 0 6px;
 }
 
 .home-chat-batches[hidden] {
   display: none;
+}
+
+/* 资料批次可以收成一行标题：入库信息不再长期占着输入框上方的位置。 */
+.home-batch-card.is-collapsed .home-batch-body {
+  display: none;
+}
+
+.home-batch-toggle {
+  padding: 0 4px;
+  color: #8d84a8;
+  font-size: 10.5px;
+  white-space: nowrap;
 }
 
 .home-batch-card {

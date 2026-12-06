@@ -14,7 +14,7 @@
   <script defer src="/static/vendor/purify.min.js"></script>
   <script defer src="/static/vendor/katex/katex.min.js"></script>
   <script defer src="/static/vendor/katex/auto-render.min.js"></script>
-  <script defer src="/static/app.js?v=20261204-chat-import"></script>
+  <script defer src="/static/app.js?v=20261206-chat-flow"></script>
   <script defer src="/static/file-preview.js?v=20261026-review-focus-v20"></script>
   <script defer src="/static/settings.js?v=20261026-review-focus-v20"></script>
   <script defer src="/static/chat-composer.js?v=20261026-review-focus-v20"></script>
@@ -35,7 +35,7 @@
   <script defer src="/static/material-submission.js?v=20261026-review-focus-v20"></script>
   <script defer src="/static/material-recovery.js?v=20261026-review-focus-v20"></script>
   <script defer src="/static/material-locations.js?v=20261026-review-focus-v20"></script>
-  <script defer src="/static/library.js?v=20261119-draft-view"></script>
+  <script defer src="/static/library.js?v=20261206-chat-flow"></script>
   <link rel="stylesheet" href="/static/workspace.css?v=20261026-review-focus-v20">
   <link rel="stylesheet" href="/static/material-workflow.css?v=20261026-review-focus-v20">
   <link rel="stylesheet" href="/static/material-correction.css?v=20261026-review-focus-v20">
@@ -47,7 +47,7 @@
   <link rel="stylesheet" href="/static/chat-composer.css?v=20261026-review-focus-v20">
   <link rel="stylesheet" href="/static/review-focus.css?v=20261026-review-focus-v20">
   <link rel="stylesheet" href="/static/conversations.css?v=20261118-conversations">
-  <link rel="stylesheet" href="/static/home-layout.css?v=20261202-home-notice-float">
+  <link rel="stylesheet" href="/static/home-layout.css?v=20261206-chat-flow">
 </head>
 <body class="home-shell">
   <svg class="icon-defs" aria-hidden="true"><defs>
@@ -139,11 +139,13 @@
                   <p class="home-empty-line">举一反三，巩固练习</p>
                   <p class="home-empty-hint">都在这里输入 ↓</p>
                 </div>
-                <div id="organize-messages" class="messages" role="log" aria-live="polite" aria-label="学习对话"><div class="empty-chat"><h3>先把内容交给我</h3><p>笔记保留原有顺序，错题逐步引导。<br>信息不清楚时，在这里补充就好。</p></div></div>
-                <div id="home-chat-batches" class="home-chat-batches" aria-live="polite" hidden></div>
-                <div id="organize-suggestions" class="contextual-actions" aria-label="建议追问" hidden><span class="suggestion-caption">建议追问</span><button id="practice-current" class="suggestion-button" type="button">从资料中选一道同类题</button></div>
-                <div id="organize-results" class="home-results" aria-label="本次已保存内容"></div>
-                <details id="organize-trace" class="trace" hidden><summary>查看本次处理过程</summary><div class="trace-content"></div></details>
+                <div id="home-chat-scroll" class="home-chat-scroll">
+                  <div id="organize-messages" class="messages" role="log" aria-live="polite" aria-label="学习对话"><div class="empty-chat"><h3>先把内容交给我</h3><p>笔记保留原有顺序，错题逐步引导。<br>信息不清楚时，在这里补充就好。</p></div></div>
+                  <div id="organize-suggestions" class="contextual-actions" aria-label="建议追问" hidden><span class="suggestion-caption">建议追问</span><button id="practice-current" class="suggestion-button" type="button">从资料中选一道同类题</button></div>
+                  <div id="organize-results" class="home-results" aria-label="本次已保存内容"></div>
+                  <div id="home-chat-batches" class="home-chat-batches" aria-live="polite" hidden></div>
+                  <details id="organize-trace" class="trace" hidden><summary>查看本次处理过程</summary><div class="trace-content"></div></details>
+                </div>
                 <div id="organize-operation" class="operation-bar" hidden><span class="operation-label" role="status"><span class="spinner"></span>正在分析与整理…</span><button class="button stop-button" type="button" data-stop-request>停止并编辑</button><small>Esc / Ctrl+C 停止</small></div>
                 <form id="organize-follow-form" class="follow-form" hidden><label for="organize-follow" class="visually-hidden">补充信息</label><textarea id="organize-follow" rows="2" maxlength="24000" placeholder="补充符号、答案或继续提问…（Ctrl+Enter 发送）"></textarea><button class="button primary icon-button" type="submit" aria-label="发送补充信息"><svg aria-hidden="true"><use href="#i-arrow"/></svg></button></form>
                 <div class="home-composer-wrap">
@@ -359,6 +361,6 @@
 <script src="{{ url_for('static', filename='ocr-choice.js') }}?v=20261026-review-focus-v20"></script>
 <script src="{{ url_for('static', filename='review.js') }}?v=20261026-review-focus-v20"></script>
 <script defer src="/static/home-panels.js?v=20261120-home"></script>
-<script defer src="/static/home-ui.js?v=20261204-chat-import"></script>
+<script defer src="/static/home-ui.js?v=20261206-chat-flow"></script>
 </body>
 </html>

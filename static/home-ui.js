@@ -545,33 +545,48 @@
       box.hidden = true;
       return;
     }
-    box.hidden = false;
     const job = batch.job || null;
-    const card = make("section", "home-batch-card");
+    const receipt = batch.receipt || {};
+    const count = Number(job && job.count ? job.count : 0);
+    const added = Number(receipt.added || 0);
+    const duplicates = Number(receipt.duplicates || 0);
+    // 一道题都没整理出来时不摆批次卡片：零条结果没有可核对的内容，只会挤占对话。
+    if ((batch.status === "ready" || batch.status === "imported") && count < 1 && added < 1 && duplicates < 1) {
+      box.hidden = true;
+      return;
+    }
+    box.hidden = false;
+    const collapsed = Boolean(batch.collapsed);
+    const card = make("section", collapsed ? "home-batch-card is-collapsed" : "home-batch-card");
     card.dataset.batchStatus = batch.status || "pending";
     const head = make("header", "home-batch-head");
+    const toggle = make("button", "text-button home-batch-toggle", collapsed ? "展开" : "收起");
+    toggle.type = "button";
+    toggle.setAttribute("aria-expanded", String(!collapsed));
+    toggle.addEventListener("click", () => {
+      setBatch(id, { collapsed: !Boolean((batchOf(id) || {}).collapsed) });
+    });
     head.append(make("strong", "home-batch-title", "练习资料"),
       make("span", "home-batch-state", batch.status === "pending" && batch.directImport
-        ? "等待资料" : BATCH_LABELS[batch.status] || "处理中"));
+        ? "等待资料" : BATCH_LABELS[batch.status] || "处理中"),
+      toggle);
     card.append(head);
-    if (job && job.source) card.append(make("p", "home-batch-note", `来源：${job.source}`));
+    const body = make("div", "home-batch-body");
+    if (job && job.source) body.append(make("p", "home-batch-note", `来源：${job.source}`));
     if (job && job.status === "ready") {
-      card.append(make("p", "home-batch-note",
-        `已整理 ${Number(job.count || 0)} 道题，尚未入库；核对来源、题目和答案后再确认。`));
+      body.append(make("p", "home-batch-note",
+        `已整理 ${count} 道题，尚未入库；核对来源、题目和答案后再确认。`));
     } else if (batch.status === "imported") {
-      const receipt = batch.receipt || {};
-      const added = Number(receipt.added || 0);
-      const duplicates = Number(receipt.duplicates || 0);
-      card.append(make("p", "home-batch-note",
+      body.append(make("p", "home-batch-note",
         `${batch.directImport ? "已入库" : "已确认入库"}：新增 ${added} 道题${duplicates ? `，${duplicates} 道相同原题未重复写入` : ""}。可在练习资料里查看。`));
     } else if (batch.status === "pending") {
-      card.append(make("p", "home-batch-note",
+      body.append(make("p", "home-batch-note",
         batch.directImport ? "可以上传文件、粘贴题目，或使用本对话已上传的文件入库。"
           : batch.materialText
           ? "用这条对话里的附件或本轮提交的文字创建预览；确认前不会写入题库。"
           : "用这条对话里的附件创建预览；如果这轮只说了“入库”，把题目贴进输入框也能直接创建。确认前不会写入题库。"));
     }
-    if (batch.error) card.append(make("p", "home-batch-error", batch.error));
+    if (batch.error) body.append(make("p", "home-batch-error", batch.error));
     const actions = make("div", "home-batch-actions");
     const addButton = (label, variant, handler, disabled) => {
       const button = make("button", `${variant || "text-button"} home-batch-button`, label);
@@ -623,7 +638,8 @@
         setBatch(id, { status: "pending", job: null, error: "" });
       });
     }
-    card.append(actions);
+    body.append(actions);
+    card.append(body);
     box.append(card);
   }
 
@@ -838,7 +854,14 @@
 
   function syncEmptyState() {
     if (!nodes.root || !nodes.messages) return;
-    nodes.root.dataset.homeEmpty = nodes.messages.querySelector(".message") ? "false" : "true";
+    const empty = nodes.messages.querySelector(".message") ? "false" : "true";
+    const changed = nodes.root.dataset.homeEmpty !== empty;
+    nodes.root.dataset.homeEmpty = empty;
+    // 首条消息到达时滚动区才拿到高度，此时补一次贴底，回答不会停在顶部。
+    if (changed && empty === "false") {
+      const scroller = document.getElementById("home-chat-scroll");
+      if (scroller) scroller.scrollTop = scroller.scrollHeight;
+    }
     updateChatHeader();
   }
 
